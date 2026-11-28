@@ -69,13 +69,14 @@ class Params:
     margin: float = 1.0   # calibration margin on activation maxima
     AB: int = 12          # activation bits (vectors, q/k/v, KV cache, h1/h3/hb)
     SLB: int = 10         # SiLU LUT index bits (top bits of h1)
+    WB: int = 8           # transformer weight bits (2 = ternary); embedding/classifier stay int8
 
 
-def qrow(W: np.ndarray):
-    """int8 per-row symmetric quantization. Returns (Wq, scale per row)."""
+def qrow(W: np.ndarray, qmax: int = 127):
+    """per-row symmetric quantization to [-qmax, qmax] (qmax=1: ternary). Returns (Wq, scale per row)."""
     amax = np.abs(W).max(axis=1)
-    s = np.where(amax > 0, amax / 127.0, 1.0)
-    return np.clip(np.round(W / s[:, None]), -127, 127).astype(I64), s
+    s = np.where(amax > 0, amax / qmax, 1.0)
+    return np.clip(np.round(W / s[:, None]), -qmax, qmax).astype(I64), s
 
 
 class IntLlama:
@@ -109,7 +110,7 @@ class IntLlama:
                                             ("w1", S[f"L{l}.xb2"], S[f"L{l}.h1"], "act"),
                                             ("w3", S[f"L{l}.xb2"], S[f"L{l}.h3"], "act"),
                                             ("w2", S[f"L{l}.hb"], 2.0 ** -P.FX, "res")):
-                Wq, sw = qrow(getattr(W, name)[l])
+                Wq, sw = qrow(getattr(W, name)[l], (1 << (P.WB - 1)) - 1)
                 ms = [_mq(s_in * sw[r] / s_out, P.MBITS) for r in range(len(sw))]
                 L[name] = dict(W=Wq, M=np.array([m for m, _ in ms], I64), S=np.array([s for _, s in ms], I64),
                                kind=kind)
