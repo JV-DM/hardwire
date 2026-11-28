@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hardwire"
+version = "0.1.0"
+description = "Compile neural-network weights into a hardwired silicon chip design (Verilog -> GDSII)"
+requires-python = ">=3.9"
+dependencies = ["numpy", "onnx"]
+
+[project.optional-dependencies]
+layout = ["klayout"]
+test = ["onnxruntime", "pytest"]
+
+[project.scripts]
+hardwire = "hardwire.compile:main"
+
+[tool.setuptools]
+packages = ["hardwire"]
