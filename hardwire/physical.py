@@ -78,6 +78,9 @@ write_verilog -noattr -noexpr -nohex -nodec {outdir}/netlist.v
                        capture_output=True, text=True, timeout=timeout)
     if r.returncode != 0:
         raise RuntimeError("yosys failed:\n" + (r.stderr or open(f"{outdir}/synth.log").read())[-3000:])
+    # older OpenSTA parsers reject `signed` on gate-level port declarations
+    nl = open(f"{outdir}/netlist.v").read()
+    open(f"{outdir}/netlist.v", "w").write(re.sub(r"\b(input|output|wire|inout) signed ", r"\1 ", nl))
     stat = open(f"{outdir}/synth_stat.txt").read()
     m = re.search(r"Chip area for (?:top )?module '\\?\S+':\s+([\d.]+)", stat) or \
         re.search(r"Chip area[^:]*:\s+([\d.]+)", stat)

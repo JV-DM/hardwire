@@ -1,0 +1,171 @@
+"""Compile an IntLlama into the engine's ROM images + micro-program.
+
+The engine executes one instruction per macro-operation; a token takes
+~3 + 12 * n_layers instructions.  All weights, tables and the program are
+read-only (mask-ROM in silicon); only activations and the KV cache are RAM.
+"""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from typing import Dict, List
+
+import numpy as np
+
+from .intmodel import IntLlama
+
+P_LANES = 8
+
+OP = dict(EMBED=1, NORM=2, MATVEC=3, ROPE=4, KVSTORE=5, ATTN=6, SILU=7, END=8)
+MODE = dict(ACT=0, RESADD=1, LOGITS=2)
+
+# instruction fields: name -> width (packed LSB first in this order)
+FIELDS = [("op", 4), ("a", 16), ("b", 16), ("c", 16), ("w", 24), ("rq", 16), ("n", 12), ("cw", 8),
+          ("mode", 2), ("l", 4), ("M", 17), ("S", 7), ("lut", 16)]
+IW = sum(w for _, w in FIELDS)
+
+
+def pack(**kw) -> int:
+    word, off = 0, 0
+    for name, w in FIELDS:
+        v = int(kw.get(name, 0))
+        assert 0 <= v < (1 << w), (name, v)
+        word |= v << off
+        off += w
+    return word
+
+
+@dataclass
+class Images:
+    params: Dict
+    prog: List[int]
+    prog_text: List[str]
+    wrom: List[int]            # 64-bit words: 8 x int8
+    rq: List[int]              # {S(7), M(17)} per row
+    nc: List[int]              # norm constants (16-bit two's complement)
+    silu: List[int]            # 16-bit two's complement
+    rsq: List[int]
+    exp2: List[int]
+    cos: List[int]
+    sin: List[int]
+    stats: Dict = field(default_factory=dict)
+
+
+def compile_llm(q: IntLlama) -> Images:
+    c, p = q.c, q.p
+    assert c.head_size == P_LANES, "engine lanes = head size (8) for now"
+    AB = p.AB
+    wrom, rq, nc, silu, prog, txt = [], [], [], [], [], []
+
+    def add_matrix(Wq, M, S):
+        rows, cols = Wq.shape
+        cw = -(-cols // P_LANES)
+        base, rqb = len(wrom), len(rq)
+        Wp = np.zeros((rows, cw * P_LANES), np.int64)
+        Wp[:, :cols] = Wq
+        for r in range(rows):
+            for w in range(cw):
+                word = 0
+                for k in range(P_LANES):
+                    word |= (int(Wp[r, w * P_LANES + k]) & 0xFF) << (8 * k)
+                wrom.append(word)
+            rq.append(((int(S[r]) & 0x7F) << 17) | (int(M[r]) & 0x1FFFF))
+        return base, rqb, cw
+
+    def add_norm(n):
+        b = len(nc)
+        nc.extend(int(v) & 0xFFFF for v in n["C"])
+        return b
+
+    # activation scratch layout (element addresses)
+    dim, kv, hid = c.dim, c.kv_dim, c.hidden_dim
+    hidp = -(-hid // P_LANES) * P_LANES
+    lay = {}
+    a = 0
+    for name, size in (("xb", dim), ("q", dim), ("k", kv), ("v", kv), ("att", dim), ("xb2", dim),
+                       ("h1", hidp), ("h3", hidp), ("hb", hidp), ("xf", dim)):
+        lay[name] = a
+        a += -(-size // P_LANES) * P_LANES
+    n_act = a
+
+    # classifier / embedding (shared int8 rows)
+    wcls_base, wcls_rq, wcls_cw = add_matrix(q.WCLS, q.ML, np.zeros(len(q.ML), np.int64))
+    emb_rq = len(rq)
+    for r in range(len(q.ME)):
+        rq.append(((int(q.SE[r]) & 0x7F) << 17) | (int(q.ME[r]) & 0x1FFFF))
+
+    def emit(t, **kw):
+        prog.append(pack(**kw))
+        txt.append(t)
+
+    emit("EMBED", op=OP["EMBED"], w=wcls_base, rq=emb_rq, n=dim, cw=wcls_cw)
+    for l, L in enumerate(q.layers):
+        mats = {k: add_matrix(L[k]["W"], L[k]["M"], L[k]["S"]) for k in ("wq", "wk", "wv", "wo", "w1", "w3", "w2")}
+        n1, n2 = add_norm(L["n1"]), add_norm(L["n2"])
+        sb = len(silu)
+        silu.extend(int(v) & 0xFFFF for v in L["SILU"])
+        emit(f"L{l} NORM att", op=OP["NORM"], b=lay["xb"], c=n1, n=dim, S=L["n1"]["SC"])
+        for nm, dst, mode in (("wq", "q", "ACT"), ("wk", "k", "ACT"), ("wv", "v", "ACT")):
+            wb, rb, cw = mats[nm]
+            emit(f"L{l} MATVEC {nm}", op=OP["MATVEC"], a=lay["xb"], b=lay[dst], w=wb, rq=rb,
+                 n=getattr(L[nm]["W"], "shape")[0], cw=cw, mode=MODE[mode])
+        emit(f"L{l} ROPE q", op=OP["ROPE"], a=lay["q"], n=dim)
+        emit(f"L{l} ROPE k", op=OP["ROPE"], a=lay["k"], n=kv)
+        emit(f"L{l} KVSTORE", op=OP["KVSTORE"], a=lay["k"], c=lay["v"], l=l)
+        emit(f"L{l} ATTN", op=OP["ATTN"], a=lay["q"], b=lay["att"], l=l, M=L["MA"], S=L["SA"])
+        wb, rb, cw = mats["wo"]
+        emit(f"L{l} MATVEC wo +=", op=OP["MATVEC"], a=lay["att"], w=wb, rq=rb, n=dim, cw=cw, mode=MODE["RESADD"])
+        emit(f"L{l} NORM ffn", op=OP["NORM"], b=lay["xb2"], c=n2, n=dim, S=L["n2"]["SC"])
+        for nm, dst in (("w1", "h1"), ("w3", "h3")):
+            wb, rb, cw = mats[nm]
+            emit(f"L{l} MATVEC {nm}", op=OP["MATVEC"], a=lay["xb2"], b=lay[dst], w=wb, rq=rb, n=hid, cw=cw,
+                 mode=MODE["ACT"])
+        emit(f"L{l} SILU*", op=OP["SILU"], a=lay["h1"], c=lay["h3"], b=lay["hb"], n=hid, lut=sb,
+             M=L["MH"], S=L["SH"])
+        wb, rb, cw = mats["w2"]
+        emit(f"L{l} MATVEC w2 +=", op=OP["MATVEC"], a=lay["hb"], w=wb, rq=rb, n=dim, cw=cw, mode=MODE["RESADD"])
+    nf = add_norm(q.nf)
+    emit("NORM final", op=OP["NORM"], b=lay["xf"], c=nf, n=dim, S=q.nf["SC"])
+    emit("MATVEC wcls -> argmax", op=OP["MATVEC"], a=lay["xf"], w=wcls_base, rq=wcls_rq, n=c.vocab_size,
+         cw=wcls_cw, mode=MODE["LOGITS"])
+    emit("END", op=OP["END"])
+
+    hs = c.head_size
+    params = dict(AB=AB, XW=p.XW, FX=p.FX, RL=p.RL, MANT=p.MANT, NT=p.NT, ROPE_F=p.ROPE_F, UF=p.UF,
+                  EXPF=p.EXPF, RECF=p.RECF, DIM=dim, KVD=kv, HID=hid, NL=c.n_layers, NH=c.n_heads,
+                  NKVH=c.n_kv_heads, KVMUL=c.kv_mul, HS=hs, SEQ=c.seq_len, VOCAB=c.vocab_size,
+                  DIVM=q.DIVM, DIVS=q.DIVS, EPS=q.EPS, SLSH=q.SLSH, AOFF=q.AOFF, N_ACT=n_act,
+                  N_PROG=len(prog), N_W=len(wrom), N_RQ=len(rq), N_NC=len(nc), N_SILU=len(silu),
+                  IW=IW, lay=lay)
+    rsq = [int(v) for v in q.RSQ]
+    exp2 = [int(v) for v in q.EXP2]
+    cos = [int(v) & 0xFFFF for v in q.COS.reshape(-1)]
+    sin = [int(v) & 0xFFFF for v in q.SIN.reshape(-1)]
+    stats = dict(weight_rom_bits=len(wrom) * 64, rq_rom_bits=len(rq) * 24, nc_bits=len(nc) * 16,
+                 silu_bits=len(silu) * 16, rsq_bits=len(rsq) * 25, exp_bits=len(exp2) * 16,
+                 rope_bits=2 * len(cos) * 16, prog_bits=len(prog) * IW,
+                 kv_cache_bits=2 * c.n_layers * c.seq_len * kv * AB, act_bits=n_act * AB,
+                 residual_bits=dim * p.XW, score_buf_bits=c.seq_len * 32)
+    return Images(params, prog, txt, wrom, rq, nc, silu, rsq, exp2, cos, sin, stats)
+
+
+def write_images(im: Images, outdir: str):
+    os.makedirs(outdir, exist_ok=True)
+
+    def wr(name, vals, width):
+        nd = (width + 3) // 4
+        with open(os.path.join(outdir, name), "w") as f:
+            f.writelines(f"{v:0{nd}x}\n" for v in vals)
+
+    wr("prog.hex", im.prog, IW)
+    wr("wrom.hex", im.wrom, 64)
+    wr("rq.hex", im.rq, 24)
+    wr("nc.hex", im.nc, 16)
+    wr("silu.hex", im.silu, 16)
+    wr("rsq.hex", im.rsq, 25)
+    wr("exp2.hex", im.exp2, 16)
+    wr("cos.hex", im.cos, 16)
+    wr("sin.hex", im.sin, 16)
+    with open(os.path.join(outdir, "program.txt"), "w") as f:
+        for i, t in enumerate(im.prog_text):
+            f.write(f"{i:3d}: {t}\n")
