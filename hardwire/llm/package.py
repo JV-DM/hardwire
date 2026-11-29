@@ -52,8 +52,8 @@ def _sha(path):
     return h.hexdigest()
 
 
-def _choose_config(cfg, wbits, target_tps, max_area_mm2, clock_mhz, objective="efficient"):
-    rows = P.sweep(cfg, clock_mhz, wbits)
+def _choose_config(cfg, wbits, target_tps, max_area_mm2, clock_mhz, objective="efficient", shape=None):
+    rows = _sweep_moe(shape, wbits, clock_mhz) if shape is not None else P.sweep(cfg, clock_mhz, wbits)
     if target_tps:
         ok = [r for r in rows if r["tokens_per_s"] >= target_tps]
         if not ok:
@@ -69,6 +69,32 @@ def _choose_config(cfg, wbits, target_tps, max_area_mm2, clock_mhz, objective="e
     if objective == "fastest":
         return max(rows, key=lambda r: (r["tokens_per_s"], -r["area_mm2"]))
     return max(rows, key=lambda r: r["tokens_per_s"] / r["area_mm2"])     # most tokens/s per mm2
+
+
+def _sweep_moe(shape, wbits, clock_mhz):
+    """engine sizes for a mixture-of-experts model, with the planner's exact per-die cycle model"""
+    from . import multichip as M
+    ops = [o for b in M.blocks(shape) for o in b.ops]
+    lane = 2 if wbits <= 2 else 4 if wbits <= 4 else 8
+    rom_bits = sum(b.weights * (8 if b.head else lane) for b in M.blocks(shape))
+    kv_bits = sum(b.kv_values for b in M.blocks(shape)) * shape.seq_len * 12
+    mem = rom_bits * P.AREA["rom_um2_per_bit"] + kv_bits * P.AREA["sram_um2_per_bit"]
+    hw = shape.hd // 8
+    pts = range(0, shape.seq_len, max(1, shape.seq_len // 64))
+    rows = []
+    for nb in [2 ** k for k in range(0, 12)]:
+        for ap in [a for a in range(1, shape.n_heads + 1) if shape.n_heads % a == 0]:
+            for wpc in [w for w in range(1, hw + 1) if hw % w == 0]:
+                for ppc in [x for x in (1, 2, 4, 8, 16, 32) if shape.seq_len % x == 0]:
+                    for rr in (1, 2, 4, 8):
+                        cfg = dict(banks=nb, rows=rr, heads=ap, wpc=wpc, ppc=ppc)
+                        cyc = sum(M.die_cycles(ops, cfg, p_) for p_ in pts) / len(pts)
+                        logic = M.die_logic_um2_130(nb, rr, ap, wpc, ppc, wbits)
+                        rows.append(dict(banks=nb, heads=ap, wpc=wpc, ppc=ppc, rows=rr, cycles=round(cyc),
+                                         tokens_per_s=clock_mhz * 1e6 / cyc, area_mm2=(logic + mem) / 1e6,
+                                         logic_mm2=logic / 1e6, rom_mm2=rom_bits * P.AREA["rom_um2_per_bit"] / 1e6,
+                                         kv_mm2=kv_bits * P.AREA["sram_um2_per_bit"] / 1e6))
+    return rows
 
 
 def _signoff_available():
@@ -104,7 +130,7 @@ def _lvs(gds, top, cir, rep):
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="hardwire chip", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("model", help="llama2.c model .bin")
+    ap.add_argument("model", help="llama2.c model .bin, or a hardwire .npz (dense or mixture of experts)")
     ap.add_argument("tokenizer", help="llama2.c tokenizer .bin")
     ap.add_argument("-o", "--out", default="chip_out", help="package folder")
     ap.add_argument("--wbits", type=int, default=8, help="weight bits: 8, 4 or 2 (ternary)")
@@ -136,20 +162,34 @@ def main(argv=None):
     rep = {"started": datetime.datetime.now().isoformat(timespec="seconds"), "model": os.path.basename(a.model)}
 
     # 1. plan
-    from .model import load_llama2c
-    cfg = load_llama2c(a.model).cfg
+    from .model import load_model
+    from . import multichip as M
+    cfg = load_model(a.model).cfg
     if a.context:
         cfg.seq_len = min(a.context, cfg.seq_len)
+    shape = M.load_shape(a.model, cfg.seq_len) if cfg.moe else None
     if a.banks is None or a.heads is None:
-        r = _choose_config(cfg, a.wbits, a.target_tps, a.max_area, a.clock_mhz, a.objective)
+        r = _choose_config(cfg, a.wbits, a.target_tps, a.max_area, a.clock_mhz, a.objective, shape)
         nb, hp, wpc, ppc, rr = r["banks"], r["heads"], r["wpc"], r["ppc"], r["rows"]
         _log(f"plan: {nb} banks x {8 * rr} lanes, {hp} heads, {wpc} word(s) and {ppc} position(s) per head per cycle "
              f"-> {r['tokens_per_s']:,.0f} tokens/s, {r['area_mm2']:.1f} mm2 (planner estimate)")
     else:
         nb, hp, wpc, ppc, rr = a.banks, a.heads, a.wpc, a.ppc, a.rows
-    est = P.area_um2(cfg, nb, hp, a.wbits, wpc=wpc, ppc=ppc, rr=rr)
-    cyc = P.mean_cycles(cfg, nb, hp, None, wpc, ppc, rr)
+    if shape is None:
+        est = P.area_um2(cfg, nb, hp, a.wbits, wpc=wpc, ppc=ppc, rr=rr)
+        cyc = P.mean_cycles(cfg, nb, hp, None, wpc, ppc, rr)
+        cycles_at = lambda pos: P.cycles_per_token(cfg, nb, hp, pos, wpc=wpc, ppc=ppc, rr=rr)
+    else:
+        row = next(r_ for r_ in _sweep_moe(shape, a.wbits, a.clock_mhz) if (r_["banks"], r_["heads"], r_["wpc"],
+                   r_["ppc"], r_["rows"]) == (nb, hp, wpc, ppc, rr))
+        est = dict(logic=row["logic_mm2"] * 1e6, rom=row["rom_mm2"] * 1e6, kv_sram=row["kv_mm2"] * 1e6,
+                   total=row["area_mm2"] * 1e6)
+        cyc = row["cycles"]
+        ops = [o for b in M.blocks(shape) for o in b.ops]
+        cfgd = dict(banks=nb, rows=rr, heads=hp, wpc=wpc, ppc=ppc)
+        cycles_at = lambda pos: M.die_cycles(ops, cfgd, pos)
     rep["plan"] = dict(banks=nb, heads=hp, wpc=wpc, ppc=ppc, rows=rr, wbits=a.wbits, context=cfg.seq_len,
+                       experts=cfg.n_experts, top_k=cfg.top_k, shared_experts=cfg.n_shared,
                        clock_mhz=a.clock_mhz, mean_cycles_per_token=cyc, tokens_per_s=a.clock_mhz * 1e6 / cyc,
                        area_mm2={k: v / 1e6 for k, v in est.items()})
     if est["total"] / 1e6 > 800:
@@ -170,7 +210,7 @@ def main(argv=None):
     chip, dt = simulate(os.path.join(out, "rtl"), im, prompt, a.steps, mask_rom=True)
     mism = sum(1 for g_, c in zip(gold, chip) if g_ != c[:3]) + abs(len(gold) - len(chip))
     cycles = [c[3] for c in chip]
-    pred = [P.cycles_per_token(cfg, nb, hp, c[0], wpc=wpc, ppc=ppc, rr=rr) for c in chip]
+    pred = [cycles_at(c[0]) for c in chip]
     gen = [c[1] for c in chip]
     text = T.decode(prompt[1:] + gen[len(prompt) - 1:]) if len(prompt) > 1 else T.decode(gen)
     rep["verify"] = dict(tokens=len(chip), mismatches=mism, bit_exact=mism == 0,
@@ -213,9 +253,11 @@ def main(argv=None):
         # 5. signoff
         if not a.no_signoff and _signoff_available():
             _log("signoff: IHP DRC on every ROM macro, LVS on the smallest of each kind")
-            drc = {}
-            for nm in segs:
-                drc[nm] = _drc(os.path.join(romdir, nm + ".gds"), nm, os.path.join(out, "reports", nm + ".lyrdb"))
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=max(1, min(4, os.cpu_count() or 1))) as ex:
+                res = ex.map(lambda nm: (nm, _drc(os.path.join(romdir, nm + ".gds"), nm,
+                                                  os.path.join(out, "reports", nm + ".lyrdb"))), segs)
+                drc = dict(res)
             # LVS time grows faster than linearly with cell count: check the smallest macro of each
             # kind, up to --lvs-max-cells (the generator is the same for every macro)
             cells = {nm: sum(1 for _ in open(os.path.join(romdir, nm + ".cir"))) for nm in segs}
@@ -320,7 +362,7 @@ built into mask-programmed ROM, and a fixed engine (no software, no instruction 
 | | |
 |---|---|
 | Engine | {p['banks']} weight banks × {8 * p['rows']} lanes, {p['heads']} attention heads in parallel ({p['wpc']} word{'s' if p['wpc'] > 1 else ''} and {p['ppc']} position{'s' if p['ppc'] > 1 else ''} per head per cycle) |
-| Weights | {p['wbits']}-bit |
+| Weights | {p['wbits']}-bit{f" · mixture of experts: {p['experts']} experts, {p['top_k']} per token" + (f", {p['shared_experts']} shared" if p['shared_experts'] else "") if p.get('experts') else ""} |
 | Context | {p['context']} tokens |
 | Speed | {p['tokens_per_s']:,.0f} tokens/s at {p['clock_mhz']:.0f} MHz ({p['mean_cycles_per_token']:,.0f} cycles per token, from the exact cycle model) |
 | Estimated area | {ar['total']:.1f} mm² (logic {ar['logic']:.1f}, weight ROM {ar['rom']:.1f}, KV cache {ar['kv_sram']:.1f}) in IHP SG13G2 130 nm |

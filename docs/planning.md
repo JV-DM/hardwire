@@ -117,7 +117,8 @@ result as ±3×.
 | quantity | source |
 |---|---|
 | Cycles per token on each die | the engine's exact cycle model. It matches RTL simulation cycle for cycle on dense Llama layers, and `tests/test_multichip.py` checks this on 5,184 configurations |
-| Mixture-of-experts and latent attention (MLA) cycles | the same per-operation costs, but the generated engine does not implement these layers yet: **estimate** |
+| Mixture-of-experts cycles | exact for the generated engine on one die (tested against RTL simulation); expert groups split across dies assume balanced routing |
+| Latent attention (MLA) cycles | the same per-operation costs, but the engine does not implement MLA yet: **estimate** |
 | 130 nm areas | measured: mask-ROM generator (0.56 µm²/bit), IHP SRAM macro (3.75 µm²/bit), synthesized engine units |
 | 28 / 7 / 5 / 3 nm areas and clocks | **estimates**, written out in `NODES` in `hardwire/llm/multichip.py` |
 | Expert routing | assumed balanced (each expert die gets its share of the active experts) |

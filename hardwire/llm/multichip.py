@@ -12,10 +12,10 @@ left after its weights and KV cache, then reports dies, area, speed and link tra
 
     python -m hardwire.llm.multichip kimi-k2 --node n5 --wbits 2 --context 8192
 
-Cycle model: the same instruction-level model as `planner.cycles_per_token` (exact for the
-generated engine on dense Llama layers, tested); mixture-of-experts and latent attention
-(MLA) layers use the same per-operation costs and are estimates until the engine supports
-them. Areas: IHP SG13G2 130 nm values are measured (see results/); other nodes are scaled
+Cycle model: the same instruction-level model as `planner.cycles_per_token`, exact for the
+generated engine on dense and mixture-of-experts Llama layers (tested against RTL simulation);
+latent attention (MLA) uses the same per-operation costs and is an estimate until the engine
+supports it. Areas: IHP SG13G2 130 nm values are measured (see results/); other nodes are scaled
 estimates with the assumptions written in NODES.
 """
 from __future__ import annotations
@@ -160,10 +160,12 @@ def from_hf_config(path_or_dict, seq_len=None) -> Shape:
 
 
 def from_llama2c(path, seq_len=None) -> Shape:
-    from .model import load_llama2c
-    c = load_llama2c(path).cfg
+    """llama2.c .bin or hardwire .npz (dense or mixture of experts)"""
+    from .model import load_model
+    c = load_model(path).cfg
     return Shape(os.path.basename(path), c.dim, c.n_layers, c.n_heads, c.n_kv_heads, c.hidden_dim, c.vocab_size,
-                 seq_len or c.seq_len)
+                 seq_len or c.seq_len, n_experts=c.n_experts, top_k=c.top_k, n_shared=c.n_shared,
+                 expert_dim=c.hidden_dim if c.n_experts else 0)
 
 
 def load_shape(spec: str, seq_len=None) -> Shape:
@@ -174,7 +176,7 @@ def load_shape(spec: str, seq_len=None) -> Shape:
         return s
     if spec.endswith(".json"):
         return from_hf_config(spec, seq_len)
-    if spec.endswith(".bin"):
+    if spec.endswith(".bin") or spec.endswith(".npz"):
         return from_llama2c(spec, seq_len)
     raise SystemExit(f"unknown model '{spec}': use a preset ({', '.join(PRESETS)}), a config.json or a llama2.c .bin")
 
@@ -229,8 +231,8 @@ def blocks(s: Shape) -> List[Block]:
         out.append(_attn_ops(s, l))
         if s.is_moe(l):
             ops, w1 = _ffn_ops(s.expert_dim, d)
-            act = s.top_k + s.n_shared
-            moe_ops = [("norm", d, 0), ("mv", s.n_experts, d), ("vec", s.n_experts, 0)] + ops * act
+            # as the engine runs it: shared experts, ROUTE (router matvec + top-k + gates), top-k experts
+            moe_ops = [("norm", d, 0)] + ops * s.n_shared + [("route", s.n_experts, d, s.top_k)] + ops * s.top_k
             out.append(Block(f"L{l}.moe", l, s.n_experts * d + (s.n_experts + s.n_shared) * w1, moe_ops))
         else:
             ops, w1 = _ffn_ops(s.hidden_dim, d)
@@ -251,7 +253,7 @@ def n_params(s: Shape):
 def active_params(s: Shape):
     tot = 0
     for b in blocks(s):
-        tot += sum(o[1] * o[2] for o in b.ops if o[0] == "mv")
+        tot += sum(o[1] * o[2] for o in b.ops if o[0] in ("mv", "route"))
     return min(tot, n_params(s))
 
 
@@ -270,6 +272,8 @@ def _cyc_parts(ops, nb, rr, pos):
             t += vec(a) + 1
         elif k == "kv":
             t += a // 8 + 1
+        elif k == "route":        # router matvec, top-k (k scans of E logits, 8R per cycle), k gates, 32-cycle divide
+            t += (-(-a // nb)) * vec(b) + 2 + o[3] * vec(a) + o[3] + 32
     return t
 
 
@@ -292,7 +296,7 @@ def op_work(ops, pos, lane_bits, kv_bits, head=False):
     mac = rom = kv = vec = 0
     for o in ops:
         k = o[0]
-        if k == "mv":
+        if k in ("mv", "route"):
             n = o[1] * o[2]
             mac += n
             rom += n * lane_bits
@@ -487,7 +491,7 @@ def plan(shape: Shape, node="n5", wbits=4, head_bits=8, kv_bits=12, users=1, max
                 eh, act = shape.expert_dim, shape.top_k + shape.n_shared
                 share = max(1, round(act * f)) if n < units else act   # balanced routing
                 ffn, _ = _ffn_ops(eh, shape.dim)
-                ops = [("norm", shape.dim, 0), ("mv", n, shape.dim)] + ffn * share
+                ops = [("norm", shape.dim, 0), ("route", n, shape.dim, share)] + ffn * share
                 label = f"{b.name} experts {start}-{start + n - 1}"
             else:
                 ops = [(o[0], -(-o[1] * n // units) if o[0] == "mv" else o[1], o[2]) + tuple(o[3:]) for o in b.ops]
@@ -629,9 +633,12 @@ def plan(shape: Shape, node="n5", wbits=4, head_bits=8, kv_bits=12, users=1, max
         notes.append(f"KV cache sized for {users} concurrent users ({users}x context storage)")
     if not N["measured"]:
         notes.append(f"{N['label']}: densities and clock are estimates (see NODES in multichip.py)")
-    if shape.mla or shape.n_experts:
-        notes.append("mixture-of-experts and latent-attention (MLA) cycle counts are estimates: the generated "
-                     "engine implements standard attention and dense FFN layers today")
+    if shape.mla:
+        notes.append("latent-attention (MLA) cycle counts are estimates: the generated engine implements "
+                     "standard (grouped-query) attention; its mixture-of-experts routing is exact")
+    elif shape.n_experts and len(dies) > 1:
+        notes.append("mixture-of-experts layers split across dies assume balanced routing; on one die the "
+                     "cycle model is exact for the generated engine")
     return Plan(shape.name, node, link, wbits, head_bits, kv_bits, shape.seq_len, users, max_die_mm2,
                 n_params(shape), active_params(shape), dies, totals, notes, wafer_info)
 

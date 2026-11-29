@@ -70,6 +70,7 @@ class Params:
     AB: int = 12          # activation bits (vectors, q/k/v, KV cache, h1/h3/hb)
     SLB: int = 10         # SiLU LUT index bits (top bits of h1)
     WB: int = 8           # transformer weight bits (2 = ternary); embedding/classifier stay int8
+    GF: int = 15          # mixture-of-experts gate fraction bits
 
 
 def qrow(W: np.ndarray, qmax: int = 127):
@@ -101,19 +102,32 @@ class IntLlama:
         # --- weights -----------------------------------------------------------------
         S = self.s
         self.layers = []
+        qmax = (1 << (P.WB - 1)) - 1
+
+        def qmat(Wf, s_in, s_out, kind):
+            Wq, sw = qrow(Wf, qmax)
+            ms = [_mq(s_in * sw[r] / s_out, P.MBITS) for r in range(len(sw))]
+            return dict(W=Wq, M=np.array([m for m, _ in ms], I64), S=np.array([s for _, s in ms], I64), kind=kind)
+
         for l in range(c.n_layers):
             L = {}
+            ffn = [("w1", S[f"L{l}.xb2"], S[f"L{l}.h1"], "act"), ("w3", S[f"L{l}.xb2"], S[f"L{l}.h3"], "act"),
+                   ("w2", S[f"L{l}.hb"], 2.0 ** -P.FX, "res")]
             for name, s_in, s_out, kind in (("wq", S[f"L{l}.xb"], S[f"L{l}.q"], "act"),
                                             ("wk", S[f"L{l}.xb"], S[f"L{l}.k"], "act"),
                                             ("wv", S[f"L{l}.xb"], S[f"L{l}.v"], "act"),
-                                            ("wo", S[f"L{l}.v"], 2.0 ** -P.FX, "res"),
-                                            ("w1", S[f"L{l}.xb2"], S[f"L{l}.h1"], "act"),
-                                            ("w3", S[f"L{l}.xb2"], S[f"L{l}.h3"], "act"),
-                                            ("w2", S[f"L{l}.hb"], 2.0 ** -P.FX, "res")):
-                Wq, sw = qrow(getattr(W, name)[l], (1 << (P.WB - 1)) - 1)
-                ms = [_mq(s_in * sw[r] / s_out, P.MBITS) for r in range(len(sw))]
-                L[name] = dict(W=Wq, M=np.array([m for m, _ in ms], I64), S=np.array([s for _, s in ms], I64),
-                               kind=kind)
+                                            ("wo", S[f"L{l}.v"], 2.0 ** -P.FX, "res")) + (() if c.moe else tuple(ffn)):
+                L[name] = qmat(getattr(W, name)[l], s_in, s_out, kind)
+            if c.moe:
+                # experts share the layer's h1 / h3 / hb scales (calibrated over all experts),
+                # so one SiLU table and one gating rule serve them all
+                L["experts"] = [{nm: qmat(getattr(W, nm)[l][e], si, so, k) for nm, si, so, k in ffn}
+                                for e in range(c.n_experts)]
+                L["shared"] = [{nm: qmat(getattr(W, "ws" + nm[1])[l][e], si, so, k) for nm, si, so, k in ffn}
+                               for e in range(c.n_shared)]
+                L["wr"] = qmat(W.wr[l], S[f"L{l}.xb2"], S[f"L{l}.rl"], "act")
+                # gate softmax in the log2 domain, like attention: u = d * s_rl * log2(e) * 2^UF
+                L["MG"], L["SG"] = _mq(S[f"L{l}.rl"] * np.log2(np.e) * (1 << P.UF), P.MBITS)
             L["n1"] = self._norm_consts(W.rms_att[l], S[f"L{l}.xb"])
             L["n2"] = self._norm_consts(W.rms_ffn[l], S[f"L{l}.xb2"])
             # softmax: u = d * A * 2^UF, A = sq*sk*log2(e)/sqrt(hs)
@@ -238,11 +252,11 @@ class IntLlama:
             o = self.matvec(L["wo"], att)[1]
             x = self.sat(x + o, P.XW)
             xb2, r2 = self.rmsnorm(x, L["n2"])
-            h1 = self.sat(self.matvec(L["w1"], xb2)[1], self.p.AB)
-            h3 = self.sat(self.matvec(L["w3"], xb2)[1], self.p.AB)
-            sl = L["SILU"][(h1 >> self.SLSH) + self.AOFF]
-            hb = self.sat(_rshift_round(sl * h3 * L["MH"], L["SH"]), self.p.AB)
-            o2 = self.matvec(L["w2"], hb)[1]
+            if c.moe:
+                x = self.moe(L, x, xb2, trace, l)
+                h1 = h3 = hb = o2 = np.zeros(1, I64)
+                continue
+            h1, h3, hb, o2 = self.ffn(L, L, xb2)
             x = self.sat(x + o2, P.XW)
             if trace is not None:
                 for nm, val in (("xb", xb), ("q", q), ("k", k), ("v", v), ("att", att), ("x_mid", x - o2),
@@ -256,6 +270,48 @@ class IntLlama:
             trace.setdefault("acc", []).append(acc)
         return logits
 
+    def ffn(self, L, E, xb2):
+        """SwiGLU FFN with the layer's tables L and the weights E (the layer or one expert)"""
+        h1 = self.sat(self.matvec(E["w1"], xb2)[1], self.p.AB)
+        h3 = self.sat(self.matvec(E["w3"], xb2)[1], self.p.AB)
+        sl = L["SILU"][(h1 >> self.SLSH) + self.AOFF]
+        hb = self.sat(_rshift_round(sl * h3 * L["MH"], L["SH"]), self.p.AB)
+        o2 = self.matvec(E["w2"], hb)[1]
+        return h1, h3, hb, o2
+
+    def route(self, L, xb2):
+        """router logits -> top-k experts (ties: lowest index) -> gates (Q GF, sum ~ 2^GF)"""
+        P = self.p
+        rl = self.sat(self.matvec(L["wr"], xb2)[1], P.AB)
+        sel = []
+        for _ in range(self.c.top_k):
+            best = None
+            for e in range(len(rl)):
+                if e not in sel and (best is None or rl[e] > rl[best]):
+                    best = e
+            sel.append(best)
+        ex = []
+        for e in sel:
+            u = (int(rl[sel[0]] - rl[e]) * L["MG"]) >> L["SG"]
+            ip, fp = u >> P.UF, u & ((1 << P.UF) - 1)
+            ex.append(int(self.EXP2[fp]) >> ip if ip < 32 else 0)
+        rec = (1 << P.RECF) // sum(ex)
+        g = [(e_ * rec + (1 << (P.RECF - P.GF - 1))) >> (P.RECF - P.GF) for e_ in ex]
+        return rl, sel, g
+
+    def moe(self, L, x, xb2, trace=None, l=0):
+        P = self.p
+        for E in L["shared"]:
+            x = self.sat(x + self.ffn(L, E, xb2)[3], P.XW)
+        rl, sel, g = self.route(L, xb2)
+        for j, e in enumerate(sel):
+            o2 = self.ffn(L, L["experts"][e], xb2)[3]
+            x = self.sat(x + _rshift_round(o2 * g[j], P.GF), P.XW)
+        if trace is not None:
+            trace.setdefault(f"L{l}.sel", []).append(np.array(sel))
+            trace.setdefault(f"L{l}.x_out", []).append(np.array(x))
+        return x
+
     # the same interface as FloatLlama for generate()
     def forward(self, tok, pos):
         return self.step(tok, pos)
@@ -267,5 +323,7 @@ class IntLlama:
         c = self.c
         n = c.vocab_size * c.dim
         for L in self.layers:
-            n += sum(L[k]["W"].size for k in ("wq", "wk", "wv", "wo", "w1", "w2", "w3"))
+            n += sum(L[k]["W"].size for k in ("wq", "wk", "wv", "wo", "w1", "w2", "w3", "wr") if k in L)
+            for E in L.get("experts", []) + L.get("shared", []):
+                n += sum(E[k]["W"].size for k in ("w1", "w2", "w3"))
         return 8 * n

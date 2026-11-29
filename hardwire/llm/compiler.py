@@ -16,8 +16,10 @@ from .intmodel import IntLlama
 
 P_LANES = 8
 
-OP = dict(EMBED=1, NORM=2, MATVEC=3, ROPE=4, KVSTORE=5, ATTN=6, SILU=7, END=8)
-MODE = dict(ACT=0, RESADD=1, LOGITS=2)
+OP = dict(EMBED=1, NORM=2, MATVEC=3, ROPE=4, KVSTORE=5, ATTN=6, SILU=7, END=8, ROUTE=9)
+MODE = dict(ACT=0, RESADD=1, LOGITS=2, GRES=3)
+# MATVEC with l = j + 1 reads expert sel[j]: weights at w + sel[j] * c * cw, requant at rq + sel[j] * c
+# (c = row groups per expert matrix). GRES adds the result to the residual scaled by gate j.
 
 # instruction fields: name -> width (packed LSB first in this order)
 FIELDS = [("op", 4), ("a", 16), ("b", 16), ("c", 16), ("w", 32), ("rq", 24), ("n", 16), ("cw", 12),
@@ -136,7 +138,8 @@ def compile_llm(q: IntLlama, nb: int = 1, ap: int = 1, wpc: int = 1, ppc: int = 
 
     emit("EMBED", op=OP["EMBED"], w=wcls_base, rq=emb_rq, n=dim, cw=wcls_cw)
     for l, L in enumerate(q.layers):
-        mats = {k: add_matrix(L[k]["W"], L[k]["M"], L[k]["S"]) for k in ("wq", "wk", "wv", "wo", "w1", "w3", "w2")}
+        mats = {k: add_matrix(L[k]["W"], L[k]["M"], L[k]["S"]) for k in ("wq", "wk", "wv", "wo", "w1", "w3", "w2")
+                if k in L}
         n1, n2 = add_norm(L["n1"]), add_norm(L["n2"])
         sb = len(silu)
         silu.extend(int(v) & 0xFFFF for v in L["SILU"])
@@ -152,14 +155,41 @@ def compile_llm(q: IntLlama, nb: int = 1, ap: int = 1, wpc: int = 1, ppc: int = 
         wb, rb, cw = mats["wo"]
         emit(f"L{l} MATVEC wo +=", op=OP["MATVEC"], a=lay["att"], w=wb, rq=rb, n=dim, cw=cw, mode=MODE["RESADD"])
         emit(f"L{l} NORM ffn", op=OP["NORM"], b=lay["xb2"], c=n2, n=dim, S=L["n2"]["SC"])
-        for nm, dst in (("w1", "h1"), ("w3", "h3")):
-            wb, rb, cw = mats[nm]
-            emit(f"L{l} MATVEC {nm}", op=OP["MATVEC"], a=lay["xb2"], b=lay[dst], w=wb, rq=rb, n=hid, cw=cw,
-                 mode=MODE["ACT"])
-        emit(f"L{l} SILU*", op=OP["SILU"], a=lay["h1"], c=lay["h3"], b=lay["hb"], n=hid, lut=sb,
-             M=L["MH"], S=L["SH"])
-        wb, rb, cw = mats["w2"]
-        emit(f"L{l} MATVEC w2 +=", op=OP["MATVEC"], a=lay["hb"], w=wb, rq=rb, n=dim, cw=cw, mode=MODE["RESADD"])
+
+        def ffn(tag, E, slot=0, gated=False, bases=None):
+            for nm, dst in (("w1", "h1"), ("w3", "h3")):
+                wb, rb, cw, grp = bases[nm] if bases else (*mats_e[nm], 0)
+                emit(f"L{l} MATVEC {nm}{tag}", op=OP["MATVEC"], a=lay["xb2"], b=lay[dst], w=wb, rq=rb, n=hid, cw=cw,
+                     mode=MODE["ACT"], l=slot, c=grp)
+            emit(f"L{l} SILU*{tag}", op=OP["SILU"], a=lay["h1"], c=lay["h3"], b=lay["hb"], n=hid, lut=sb,
+                 M=L["MH"], S=L["SH"])
+            wb, rb, cw, grp = bases["w2"] if bases else (*mats_e["w2"], 0)
+            emit(f"L{l} MATVEC w2{tag} +=", op=OP["MATVEC"], a=lay["hb"], w=wb, rq=rb, n=dim, cw=cw,
+                 mode=MODE["GRES" if gated else "RESADD"], l=slot, c=grp)
+
+        if not c.moe:
+            mats_e = mats
+            ffn("", L)
+            continue
+        for si, E in enumerate(L["shared"]):
+            mats_e = {k: add_matrix(E[k]["W"], E[k]["M"], E[k]["S"]) for k in ("w1", "w3", "w2")}
+            ffn(f" shared{si}", E)
+        rw, rrq, rcw = add_matrix(L["wr"]["W"], L["wr"]["M"], L["wr"]["S"])
+        emit(f"L{l} ROUTE top-{c.top_k} of {c.n_experts}", op=OP["ROUTE"], a=lay["xb2"], w=rw, rq=rrq,
+             n=c.n_experts, cw=rcw, M=L["MG"], S=L["SG"])
+        # all experts of one matrix back to back: expert e starts at base + e * groups * cw
+        bases = {}
+        for nm in ("w1", "w3", "w2"):
+            first = None
+            for e, E in enumerate(L["experts"]):
+                wb, rb, cw = add_matrix(E[nm]["W"], E[nm]["M"], E[nm]["S"])
+                grp = -(-E[nm]["W"].shape[0] // nb)
+                if first is None:
+                    first = (wb, rb, cw, grp)
+                assert wb == first[0] + e * grp * cw and rb == first[1] + e * grp
+            bases[nm] = first
+        for j in range(c.top_k):
+            ffn(f" expert slot {j}", None, slot=j + 1, gated=True, bases=bases)
     nf = add_norm(q.nf)
     emit("NORM final", op=OP["NORM"], b=lay["xf"], c=nf, n=dim, S=q.nf["SC"])
     emit("MATVEC wcls -> argmax", op=OP["MATVEC"], a=lay["xf"], w=wcls_base, rq=wcls_rq, n=c.vocab_size,
@@ -172,7 +202,8 @@ def compile_llm(q: IntLlama, nb: int = 1, ap: int = 1, wpc: int = 1, ppc: int = 
                   NKVH=c.n_kv_heads, KVMUL=c.kv_mul, HS=hs, SEQ=c.seq_len, VOCAB=c.vocab_size,
                   DIVM=q.DIVM, DIVS=q.DIVS, EPS=q.EPS, SLSH=q.SLSH, AOFF=q.AOFF, N_ACT=n_act,
                   N_PROG=len(prog), N_W=len(wrom), N_RQ=len(rq), N_NC=(-(-len(nc) // 8) + rr) * 8, N_SILU=len(silu),
-                  IW=IW, lay=lay, NB=nb, AP=ap, HW=hs // P_LANES, NPASS=c.n_heads // ap, KSL=kv // P_LANES, WPC=wpc, PPC=ppc, WBL=WBL, N_C=len(crom), R=rr)
+                  IW=IW, lay=lay, NB=nb, AP=ap, HW=hs // P_LANES, NPASS=c.n_heads // ap, KSL=kv // P_LANES, WPC=wpc, PPC=ppc, WBL=WBL, N_C=len(crom), R=rr,
+                  NE=max(c.n_experts, 1), TOPK=max(c.top_k, 1), GF=p.GF)
     rsq = [int(v) for v in q.RSQ]
     exp2 = [int(v) for v in q.EXP2]
     cos = [int(v) & 0xFFFF for v in q.COS.reshape(-1)]

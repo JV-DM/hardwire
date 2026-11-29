@@ -32,7 +32,8 @@ weights ──► plan ──► compile ──► verify ──► ROM layouts 
 | ROM read timing from transistor-level simulation (IHP models, slow/typical/fast corners) | ✅ |
 | Small classifier networks → fully routed chip + Tiny Tapeout project | ✅ `hardwire net` |
 | KV cache as SRAM macros, full-chip place & route, pad ring, foundry submission | ⬜ open (each package's `TAPEOUT_CHECKLIST.md`) |
-| Mixture-of-experts and latent attention in the generated engine | ⬜ planned (the planner already estimates them) |
+| Mixture-of-experts models (router, top-k, gated experts, shared experts) on the chip, bit-exact | ✅ |
+| Latent attention (DeepSeek-V3 / Kimi K2 style) in the generated engine | ⬜ planned (the planner estimates it) |
 
 ## Install
 

@@ -70,5 +70,38 @@ the floating-point model's text. It accepts the same engine-size options.
 ## Models
 
 The engine supports the Llama architecture: RMSNorm, rotary embeddings, grouped-query
-attention, SwiGLU, and an embedding shared with the classifier. Mixture-of-experts and
-latent attention are planned (the multi-chip planner already estimates them).
+attention, SwiGLU, and an embedding shared with the classifier. It also supports
+**mixture-of-experts** feed-forward layers in the Mixtral / DeepSeek style:
+
+- a router picks the top-k experts per token (ties go to the lowest index);
+- their gates are a softmax over the k chosen logits, computed with the exp2 table and one exact division;
+- each chosen expert's output is added to the residual scaled by its gate;
+- optional shared experts are always on.
+
+Latent attention (DeepSeek-V3 / Kimi K2) is planned; the multi-chip planner already
+estimates it.
+
+Models come as llama2.c `.bin` files or as hardwire `.npz` files. To make a mixture-of-experts
+model from a dense one ("upcycling": every expert starts as a copy of the feed-forward block):
+
+```bash
+python -m hardwire.llm.model upcycle stories260K.bin stories260K_moe8.npz --experts 8 --top-k 2
+hardwire chip stories260K_moe8.npz tok512.bin -o chip_moe --context 128
+```
+
+The upcycled stories260K has 1.4M parameters and writes the same stories as the original. On the
+chip, every token and logit matches the integer model (`tests/test_moe_chip.py`, which also
+covers random models with shared experts, 5 or 7 experts, top-1 and top-3 routing, and ternary
+weights).
+
+### How routing runs on the chip
+
+| step | instruction | cycles |
+|---|---|---|
+| router logits | `ROUTE`: a matrix–vector product over the E experts | as any matrix of E rows |
+| pick the top k | k scans over the E logits, 8 × rows logits compared per cycle | k × ⌈E / (8 × rows)⌉ |
+| gates | one exp2 table lookup per chosen expert, then one 32-step division | k + 32 |
+| experts | `MATVEC` with indirect addressing: expert `sel[j]` sits at `base + sel[j] × stride` in the ROM | as a dense FFN, k times |
+| combine | the last expert matrix adds its output × gate to the residual | — |
+
+All experts are in the weight ROM; only the chosen ones are read for a token.

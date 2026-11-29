@@ -17,7 +17,7 @@ import numpy as np
 from .compiler import compile_llm, write_images
 from .engine_rtl import gen_engine
 from .intmodel import IntLlama, Params
-from .model import FloatLlama, Tokenizer, generate, load_llama2c
+from .model import FloatLlama, Tokenizer, generate, load_llama2c, load_model
 
 TB = r"""
 `timescale 1ns/1ps
@@ -62,7 +62,7 @@ endmodule
 
 
 def build(model_bin, tok_bin, out, params=Params(), nb=1, ap=1, wpc=1, ppc=1, rr=1, context=None):
-    W = load_llama2c(model_bin)
+    W = load_model(model_bin)
     if context:                       # a shorter KV cache: the chip serves at most `context` tokens
         W.cfg.seq_len = min(context, W.cfg.seq_len)
     T = Tokenizer(tok_bin, W.cfg.vocab_size)

@@ -49,6 +49,8 @@ module llm_engine #(parameter MEMDIR = "./")(
   localparam RECF = @RECF@, DIVM = @DIVM@, DIVS = @DIVS@, EPS = @EPS@, SLSH = @SLSH@, AOFF = @AOFF@;
   localparam IW = @IW@, NB = @NB@, AP = @AP@, NPASS = @NPASS@, KSL = @KSL@, WPC = @WPC@, PPC = @PPC@, WBL = @WBL@;
   localparam SEQG = SEQ / PPC, R = @R@;
+  localparam NE = @NE@, TOPK = @TOPK@, GF = @GF@;        // mixture of experts (NE = 1: dense model)
+  localparam RT = 8 * R;                                  // router logits compared per cycle in top-k
   localparam XROWS = ((DIM / 8 + R - 1) / R) * R;
 
   // ------------------------------------------------------------------ small read-only memories
@@ -103,7 +105,7 @@ module llm_engine #(parameter MEMDIR = "./")(
   // ------------------------------------------------------------------ state
   localparam S_IDLE = 0, S_FETCH = 1, S_EMB = 2, S_N1 = 3, S_N2 = 4, S_N3 = 5, S_MV = 6, S_MVF = 7,
              S_ROPE = 8, S_KV = 9, S_A1 = 10, S_A2 = 11, S_DIV = 12, S_A4 = 13, S_SILU = 14, S_DONE = 15,
-             S_AQ = 16;
+             S_AQ = 16, S_TK = 17, S_TG = 18, S_TD = 19;
   reg [4:0] st;
   assign busy = (st != S_IDLE);
   reg [@TOKW@-1:0] tok;
@@ -124,6 +126,15 @@ module llm_engine #(parameter MEMDIR = "./")(
   reg [31:0] dq [0:AP-1];
   reg [31:0] drem [0:AP-1];
   reg [5:0]  dcnt;
+  // ---- mixture of experts: router logits, chosen experts, gate exponents and reciprocal
+  reg signed [AB-1:0] rlog [0:NE-1];
+  reg [15:0] sel [0:TOPK-1];
+  reg [NE-1:0] used;
+  reg [15:0] egs [0:TOPK-1];
+  reg [31:0] gsum, grec, gdr;
+  reg [15:0] tj, te, tbi;
+  reg signed [AB-1:0] tbest;
+  reg thave;
   reg signed [47:0] best;
   reg [@TOKW@-1:0] besti;
   integer k, a, b;
@@ -167,10 +178,19 @@ module llm_engine #(parameter MEMDIR = "./")(
     endcase
   end
   wire emb_next = (st == S_EMB) || (st == S_FETCH && f_op == @OP_EMBED@);
-  assign wrom_a = f_w + ni * f_cw + nwi;
+  // expert matvec (l = slot + 1): weights and requant constants of expert sel[slot]
+  wire xind = (f_op == @OP_MATVEC@) && (f_l != 0);
+  wire [15:0] xslot = xind ? (f_l - 1) : 16'd0;
+  wire [15:0] xexp = sel[xslot];
+  wire [47:0] xoff_w = xind ? xexp * f_c * f_cw : 48'd0;
+  wire [47:0] xoff_rq = xind ? xexp * f_c : 48'd0;
+  assign wrom_a = f_w + xoff_w + ni * f_cw + nwi;
   assign crom_a = emb_next ? (f_w + (tok / NB) * f_cw + ni) : (f_w + ni * f_cw + nwi);
   wire use_c = (f_mode == @MODE_LOGITS@);
-  assign rq_a = emb_next ? (f_rq + tok / NB) : (f_rq + ni);
+  assign rq_a = emb_next ? (f_rq + tok / NB) : (f_rq + xoff_rq + ni);
+  // gate of the expert slot: (e * rec + round) >> (RECF - GF), Q GF
+  wire [63:0] gate_w = ({48'd0, egs[xslot]} * {32'd0, grec} + (64'd1 << (RECF - GF - 1))) >> (RECF - GF);
+  wire signed [63:0] gate = $signed(gate_w);
   wire signed [63:0] bfin [0:NB-1];
   wire signed [63:0] bprod [0:NB-1];
   wire signed [63:0] bq [0:NB-1];
@@ -329,6 +349,7 @@ module llm_engine #(parameter MEMDIR = "./")(
             @OP_EMBED@:   st <= S_EMB;
             @OP_NORM@:    st <= S_N1;
             @OP_MATVEC@:  begin st <= S_MV; best <= -48'sd1 <<< 46; besti <= 0; end
+            @OP_ROUTE@:   st <= S_MV;
             @OP_ROPE@:    st <= S_ROPE;
             @OP_KVSTORE@: st <= S_KV;
             @OP_ATTN@:    begin st <= S_AQ; for (a = 0; a < AP; a = a + 1) smax[a] <= -32'sd2147483647; end
@@ -361,9 +382,12 @@ module llm_engine #(parameter MEMDIR = "./")(
               rr = i * NB + b;
               acc[b] <= 0;
               if (rr < f_n) begin
-                case (f_mode)
+                if (f_op == @OP_ROUTE@) rlog[rr] <= satab(bq[b]);
+                else case (f_mode)
                   @MODE_ACT@:    actm[(f_b + rr) >> 3][AB*(rr & 7) +: AB] <= satab(bq[b]);
                   @MODE_RESADD@: xrow[rr >> 3][XW*(rr & 7) +: XW] <= satxw(xl(xrow[rr >> 3], rr & 7) + bq[b]);
+                  @MODE_GRES@:   xrow[rr >> 3][XW*(rr & 7) +: XW] <= satxw(xl(xrow[rr >> 3], rr & 7) +
+                                   ((bq[b] * gate + (64'sd1 <<< (GF - 1))) >>> GF));
                   default: if (bprod[b] > tb) begin tb = bprod[b]; ti = rr; end
                 endcase
               end
@@ -376,8 +400,56 @@ module llm_engine #(parameter MEMDIR = "./")(
           end
         end
         S_MVF: begin
-          if (f_mode == @MODE_LOGITS@) begin tok_out <= besti; best_logit <= best; end
-          pc <= pc + 1; st <= S_FETCH;
+          if (f_op == @OP_ROUTE@) begin
+            st <= S_TK; tj <= 0; te <= 0; thave <= 1'b0; used <= 0;
+          end else begin
+            if (f_mode == @MODE_LOGITS@) begin tok_out <= besti; best_logit <= best; end
+            pc <= pc + 1; st <= S_FETCH;
+          end
+        end
+        // top-k: TOPK scans over the NE router logits, RT per cycle, in ascending order with a strict
+        // comparison (ties -> lowest index)
+        S_TK: begin : tkb
+          reg signed [AB-1:0] bv;
+          reg [15:0] bi;
+          reg bh;
+          integer q;
+          bv = tbest; bi = tbi; bh = thave;
+          for (q = 0; q < RT; q = q + 1)
+            if (te + q < NE)
+              if (!used[te + q] && (!bh || rlog[te + q] > bv)) begin bv = rlog[te + q]; bi = te + q; bh = 1'b1; end
+          if (te + RT >= NE) begin
+            sel[tj] <= bi;
+            used[bi] <= 1'b1;
+            thave <= 1'b0; te <= 0;
+            if (tj == TOPK - 1) begin st <= S_TG; tj <= 0; gsum <= 0; end else tj <= tj + 1;
+          end else begin
+            tbest <= bv; tbi <= bi; thave <= bh;
+            te <= te + RT;
+          end
+        end
+        // gate exponents: e_j = 2^-(u) via the exp2 table, u = (logit_max - logit_j) * M >> S
+        S_TG: begin : tgb
+          reg signed [63:0] gd, gu;
+          reg [63:0] gip;
+          reg [15:0] ge;
+          gd = rlog[sel[0]] - rlog[sel[tj]];
+          gu = (gd * $signed({1'b0, f_M})) >>> f_S;
+          gip = gu >> UF;
+          ge = (gip >= 16) ? 16'd0 : (exprom[gu[UF-1:0]] >> gip[4:0]);
+          egs[tj] <= ge;
+          gsum <= gsum + ge;
+          if (tj == TOPK - 1) begin st <= S_TD; dcnt <= 31; grec <= 0; gdr <= 0; end else tj <= tj + 1;
+        end
+        // rec = 2^RECF / sum of the gate exponents (restoring divider, one bit per cycle)
+        S_TD: begin : tdb
+          reg [32:0] trial;
+          reg [31:0] remx;
+          remx = {gdr[30:0], (dcnt == RECF) ? 1'b1 : 1'b0};
+          trial = {1'b0, remx} - {1'b0, gsum};
+          if (!trial[32]) begin gdr <= trial[31:0]; grec <= {grec[30:0], 1'b1}; end
+          else begin gdr <= remx; grec <= {grec[30:0], 1'b0}; end
+          if (dcnt == 0) begin pc <= pc + 1; st <= S_FETCH; end else dcnt <= dcnt - 1;
         end
         S_ROPE: begin
           for (b = 0; b < R; b = b + 1) if ((i*R + b) * 8 < f_n) actm[(f_a >> 3) + i*R + b] <= rope_row[b];
