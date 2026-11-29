@@ -388,17 +388,21 @@ module llm_engine #(parameter MEMDIR = "./")(
           end
           if (dcnt == 0) begin st <= S_A4; i <= 0; end else dcnt <= dcnt - 1;
         end
-        // outputs of the pass, one element per cycle
+        // outputs of the pass, 8 elements (one activation row) per cycle
         S_A4: begin : a4b
           reg signed [63:0] ao;
           reg [31:0] dsel, el;
-          dsel = dq[i / HS];
-          ao = num[i];
-          ao = ao * $signed({1'b0, dsel[16:0]});
-          ao = (ao + (64'sd1 <<< (RECF - 1))) >>> RECF;
-          el = f_b + hp * (AP * HS) + i;
-          actm[el >> 3][AB*(el & 7) +: AB] <= satab(ao);
-          if (i == AP*HS - 1) begin
+          reg [8*AB-1:0] orow;
+          for (k = 0; k < 8; k = k + 1) begin
+            el = i * 8 + k;
+            dsel = dq[el / HS];
+            ao = num[el];
+            ao = ao * $signed({1'b0, dsel[16:0]});
+            ao = (ao + (64'sd1 <<< (RECF - 1))) >>> RECF;
+            orow[AB*k +: AB] = satab(ao);
+          end
+          actm[(f_b >> 3) + hp * (AP * HS / 8) + i] <= orow;
+          if (i == AP*HS/8 - 1) begin
             i <= 0;
             if (hp == NPASS - 1) begin pc <= pc + 1; st <= S_FETCH; end
             else begin

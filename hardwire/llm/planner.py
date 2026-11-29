@@ -21,7 +21,7 @@ import os
 
 # ---- measured / assumed constants (IHP SG13G2 130 nm), um^2
 AREA = dict(
-    core_fixed=2.0e6,        # engine without bank/head units (control, 8-lane norm/SiLU/RoPE, buffers)
+    core_fixed=3.34e6,       # synthesized core with 1 bank + 1 head = 3.77 mm^2, minus those two units
     bank_unit=0.138e6,       # synthesized: 8-lane MAC + accumulator + requantization
     head_unit=None,          # filled from units.json when available
     rom_um2_per_bit=1.5,     # mask ROM estimate (no open ROM compiler for SG13G2); range ~1-2
@@ -65,7 +65,7 @@ def cycles_per_token(cfg, nb: int, ap: int, pos: int, overhead: int = 0, wpc: in
     cw = lambda cols: -(-cols // 8)
     mv = lambda rows, cols: (-(-rows // nb)) * cw(cols) + 1
     norm = 2 * (d // 8) + 1                        # 8 lanes: sum of squares, then normalize
-    attn = NPASS * (ap * HW + 2 * (pos + 1) * (HW // wpc) + 32 + ap * hs)
+    attn = NPASS * (ap * HW + 2 * (pos + 1) * (HW // wpc) + 32 + ap * hs // 8)
     layer = (norm + 1) + (mv(d, d) + 1) + (mv(kv, d) + 1) * 2 + (d // 8 + 1) + (kv // 8 + 1) + (kv // 8 + 1) \
         + (attn + 1) + (mv(d, d) + 1) + (norm + 1) + (mv(hid, d) + 1) * 2 + (cw(hid) + 1) + (mv(d, hid) + 1)
     total = 1 + (d // 8 + 1) + L * layer + (norm + 1) + (mv(V, d) + 1) + 2
@@ -91,7 +91,7 @@ def memory_bits(cfg, wbits=8, ab=12, nb=1):
 
 
 def area_um2(cfg, nb, ap, wbits=8, ab=12, wpc=1):
-    m = memory_bits(cfg, wbits, ab, nb)
+    m = memory_bits(cfg, wbits, ab, 1)   # real weights only: idle bank lanes need no ROM cells
     # a head unit's multipliers scale with the words it handles per cycle (upper bound)
     logic = AREA["core_fixed"] + nb * AREA["bank_unit"] + ap * wpc * AREA["head_unit"]
     rom = m["weight_rom_bits"] * AREA["rom_um2_per_bit"]
