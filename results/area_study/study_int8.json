@@ -1,0 +1,23 @@
+{
+ "int8_plain": {
+  "adds": 555499,
+  "adder_bits": 9498067,
+  "weights": 226560,
+  "nnz": 224668,
+  "seconds": 62.022141218185425
+ },
+ "int8_plain_layer0": {
+  "adds": 111172,
+  "adder_bits": 1901204,
+  "weights": 45312,
+  "nnz": 44928,
+  "seconds": 11.4068603515625
+ },
+ "int8_shared_layer0": {
+  "adds": 47096,
+  "adder_bits": 875297,
+  "weights": 45312,
+  "nnz": 44928,
+  "seconds": 1083.512095451355
+ }
+}

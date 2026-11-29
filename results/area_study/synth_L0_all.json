@@ -1,0 +1,166 @@
+[
+ {
+  "model": "ternary",
+  "group": "qkv",
+  "shape": [
+   128,
+   64
+  ],
+  "shared": false,
+  "adds": 5204,
+  "adder_bits": 74767,
+  "area_um2": 1948793,
+  "sec": 68
+ },
+ {
+  "model": "ternary",
+  "group": "qkv",
+  "shape": [
+   128,
+   64
+  ],
+  "shared": true,
+  "adds": 1909,
+  "adder_bits": 31283,
+  "area_um2": 1410691,
+  "sec": 49
+ },
+ {
+  "model": "ternary",
+  "group": "wo",
+  "shape": [
+   64,
+   64
+  ],
+  "shared": false,
+  "adds": 2401,
+  "adder_bits": 34590,
+  "area_um2": 1060560,
+  "sec": 34
+ },
+ {
+  "model": "ternary",
+  "group": "wo",
+  "shape": [
+   64,
+   64
+  ],
+  "shared": true,
+  "adds": 1095,
+  "adder_bits": 17527,
+  "area_um2": 800210,
+  "sec": 25
+ },
+ {
+  "model": "ternary",
+  "group": "w13",
+  "shape": [
+   344,
+   64
+  ],
+  "shared": false,
+  "adds": 13863,
+  "adder_bits": 199209,
+  "area_um2": 5866289,
+  "sec": 173,
+  "chunks": 5
+ },
+ {
+  "model": "ternary",
+  "group": "w13",
+  "shape": [
+   344,
+   64
+  ],
+  "shared": true,
+  "adds": 6097,
+  "adder_bits": 97782,
+  "area_um2": 4459968,
+  "sec": 129,
+  "chunks": 5
+ },
+ {
+  "model": "ternary",
+  "group": "w2",
+  "shape": [
+   64,
+   172
+  ],
+  "shared": false,
+  "adds": 7018,
+  "adder_bits": 99185,
+  "area_um2": 3620927,
+  "sec": 102,
+  "chunks": 3
+ },
+ {
+  "model": "ternary",
+  "group": "w2",
+  "shape": [
+   64,
+   172
+  ],
+  "shared": true,
+  "adds": 3123,
+  "adder_bits": 48136,
+  "area_um2": 2305072,
+  "sec": 69,
+  "chunks": 3
+ },
+ {
+  "model": "int4",
+  "group": "wo",
+  "shape": [
+   64,
+   64
+  ],
+  "shared": false,
+  "adds": 4404,
+  "adder_bits": 66846,
+  "area_um2": 2613443,
+  "sec": 82,
+  "chunks": 2
+ },
+ {
+  "model": "int4",
+  "group": "wo",
+  "shape": [
+   64,
+   64
+  ],
+  "shared": true,
+  "adds": 2400,
+  "adder_bits": 38902,
+  "area_um2": 1764778,
+  "sec": 56,
+  "chunks": 2
+ },
+ {
+  "model": "int8",
+  "group": "wo",
+  "shape": [
+   64,
+   64
+  ],
+  "shared": false,
+  "adds": 9939,
+  "adder_bits": 169886,
+  "area_um2": 6900497,
+  "sec": 223,
+  "chunks": 4
+ },
+ {
+  "model": "int8",
+  "group": "wo",
+  "shape": [
+   64,
+   64
+  ],
+  "shared": true,
+  "adds": 5150,
+  "adder_bits": 92990,
+  "area_um2": 4077166,
+  "sec": 133,
+  "chunks": 4
+ }
+]

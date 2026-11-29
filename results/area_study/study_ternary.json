@@ -1,0 +1,16 @@
+{
+ "ternary_plain": {
+  "adds": 138936,
+  "adder_bits": 1990082,
+  "weights": 226560,
+  "nnz": 141936,
+  "seconds": 3.0469295978546143
+ },
+ "ternary_shared": {
+  "adds": 55149,
+  "adder_bits": 891990,
+  "weights": 226560,
+  "nnz": 141936,
+  "seconds": 89.19998955726624
+ }
+}

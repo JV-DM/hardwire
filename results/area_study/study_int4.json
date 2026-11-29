@@ -1,0 +1,16 @@
+{
+ "int4_plain": {
+  "adds": 245938,
+  "adder_bits": 3723568,
+  "weights": 226560,
+  "nnz": 191959,
+  "seconds": 11.085848331451416
+ },
+ "int4_shared": {
+  "adds": 113282,
+  "adder_bits": 1876562,
+  "weights": 226560,
+  "nnz": 191959,
+  "seconds": 424.07851696014404
+ }
+}

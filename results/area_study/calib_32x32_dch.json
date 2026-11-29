@@ -1,0 +1,42 @@
+[
+ {
+  "bits": 8,
+  "shared": false,
+  "adds": 2484,
+  "adder_bits": 42920,
+  "area_um2": 1588852.9188,
+  "cells": null,
+  "sec": 105,
+  "um2_per_adder_bit": 37.01894032618826
+ },
+ {
+  "bits": 8,
+  "shared": true,
+  "adds": 1282,
+  "adder_bits": 23705,
+  "area_um2": 1013542.5132,
+  "cells": null,
+  "sec": 86,
+  "um2_per_adder_bit": 42.75648653026788
+ },
+ {
+  "bits": 2,
+  "shared": false,
+  "adds": 173,
+  "adder_bits": 2877,
+  "area_um2": 104469.2586,
+  "cells": null,
+  "sec": 5,
+  "um2_per_adder_bit": 36.31187299270073
+ },
+ {
+  "bits": 2,
+  "shared": true,
+  "adds": 127,
+  "adder_bits": 2282,
+  "area_um2": 84433.0662,
+  "cells": null,
+  "sec": 5,
+  "um2_per_adder_bit": 36.99959079754601
+ }
+]

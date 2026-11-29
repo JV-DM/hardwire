@@ -1,0 +1,10 @@
+{
+ "ppl_float": 2.609395653785181,
+ "ppl_ternary_ptq": 312.645619685293,
+ "ppl_ternary_qat": 3.217793651200966,
+ "agree_int8_chip": 0.9867716535433071,
+ "agree_ternary_chip": 0.8453543307086614,
+ "text_bos": "Once upon a time, there was a little girl named Lily. She loved to play outside in the park. One day, she saw a big, scary box in the park. She wanted to play with it, but she didn't want to go to the park.\nLily's mom said, \"Lily, you can't find it.\" Lily was sad and didn't know what to do. She",
+ "text_Zoo": "Zoop was a little girl named Lily. She loved to play outside in the park. One day, she saw a big, scary ball. She wanted to play with it, but she didn't want to go to the park.\n\"Hi, Joh,\" said the ball. \"It's a small ball!\"\n\"It's a small ball!\" Johnny said",
+ "text_The cat sat": "The cat sat down and slowly. The cat was very happy. The cat was very happy. The cat was very happy. The cat was very happy.\nThe cat was very happy. The cat was very happy. The cat was very happy. The cat was very happy. The cat was very happy. The cat was very happy. The cat was very happy. The cat was very happy. The cat was very happy. The cat was very happy.\nThe cat"
+}
