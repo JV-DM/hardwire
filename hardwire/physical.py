@@ -59,6 +59,8 @@ read_liberty -lib -ignore_miss_dir -setattr blackbox {P['lib']}
 {chr(10).join(f'read_verilog -sv {os.path.abspath(r)}' for r in rtl)}
 hierarchy -check -top {top}
 {f'''synth -flatten -top {top} -noabc -run :fine
+memory_map
+opt -full
 techmap -map +/techmap.v -map {os.path.join(os.path.dirname(__file__), "..", "pdk", "ripple_lcu.v")}
 opt -fast -full
 clean''' if area_only else f'synth -flatten -top {top}'}

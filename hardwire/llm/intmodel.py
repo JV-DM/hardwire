@@ -148,7 +148,7 @@ class IntLlama:
         for pr in prompts:
             g = FloatLlama(self.W)
             g.trace = f.trace
-            generate(g, pr, steps)
+            generate(g, pr, min(steps, self.c.seq_len))
         self.s = {}
         for k, v in f.trace.items():
             a = np.abs(np.array(v))

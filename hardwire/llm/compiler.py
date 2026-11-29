@@ -20,8 +20,8 @@ OP = dict(EMBED=1, NORM=2, MATVEC=3, ROPE=4, KVSTORE=5, ATTN=6, SILU=7, END=8)
 MODE = dict(ACT=0, RESADD=1, LOGITS=2)
 
 # instruction fields: name -> width (packed LSB first in this order)
-FIELDS = [("op", 4), ("a", 16), ("b", 16), ("c", 16), ("w", 24), ("rq", 16), ("n", 12), ("cw", 8),
-          ("mode", 2), ("l", 4), ("M", 17), ("S", 7), ("lut", 16)]
+FIELDS = [("op", 4), ("a", 16), ("b", 16), ("c", 16), ("w", 32), ("rq", 24), ("n", 16), ("cw", 12),
+          ("mode", 2), ("l", 8), ("M", 17), ("S", 7), ("lut", 16)]
 IW = sum(w for _, w in FIELDS)
 
 
@@ -40,8 +40,8 @@ class Images:
     params: Dict
     prog: List[int]
     prog_text: List[str]
-    wrom: List[int]            # 64-bit words: 8 x int8
-    rq: List[int]              # {S(7), M(17)} per row
+    wrom: List[int]            # NB x 64-bit: bank b holds rows b, b+NB, ... (8 x int8 per bank)
+    rq: List[int]              # NB x {S(7), M(17)} per row group
     nc: List[int]              # norm constants (16-bit two's complement)
     silu: List[int]            # 16-bit two's complement
     rsq: List[int]
@@ -51,25 +51,42 @@ class Images:
     stats: Dict = field(default_factory=dict)
 
 
-def compile_llm(q: IntLlama) -> Images:
+def compile_llm(q: IntLlama, nb: int = 1, ap: int = 1, wpc: int = 1) -> Images:
+    """nb: weight-ROM banks (rows computed in parallel); ap: attention heads in parallel;
+    wpc: 8-value words per head per cycle in attention (divides head_size / 8)."""
     c, p = q.c, q.p
-    assert c.head_size == P_LANES, "engine lanes = head size (8) for now"
+    assert c.head_size % P_LANES == 0, "head size must be a multiple of 8"
+    assert c.n_heads % ap == 0, "heads in parallel must divide the number of heads"
+    assert c.kv_dim % P_LANES == 0
+    assert (c.head_size // P_LANES) % wpc == 0, "words per cycle must divide head_size / 8"
     AB = p.AB
     wrom, rq, nc, silu, prog, txt = [], [], [], [], [], []
+
+    def rq_entry(m, s_):
+        return ((int(s_) & 0x7F) << 17) | (int(m) & 0x1FFFF)
 
     def add_matrix(Wq, M, S):
         rows, cols = Wq.shape
         cw = -(-cols // P_LANES)
+        groups = -(-rows // nb)
         base, rqb = len(wrom), len(rq)
-        Wp = np.zeros((rows, cw * P_LANES), np.int64)
-        Wp[:, :cols] = Wq
-        for r in range(rows):
+        Wp = np.zeros((groups * nb, cw * P_LANES), np.int64)
+        Wp[:rows, :cols] = Wq
+        Mp = np.zeros(groups * nb, np.int64)
+        Sp = np.zeros(groups * nb, np.int64)
+        Mp[:rows], Sp[:rows] = M, S
+        for g in range(groups):
             for w in range(cw):
                 word = 0
-                for k in range(P_LANES):
-                    word |= (int(Wp[r, w * P_LANES + k]) & 0xFF) << (8 * k)
+                for b in range(nb):
+                    r = g * nb + b
+                    for k in range(P_LANES):
+                        word |= (int(Wp[r, w * P_LANES + k]) & 0xFF) << (64 * b + 8 * k)
                 wrom.append(word)
-            rq.append(((int(S[r]) & 0x7F) << 17) | (int(M[r]) & 0x1FFFF))
+            rqw = 0
+            for b in range(nb):
+                rqw |= rq_entry(Mp[g * nb + b], Sp[g * nb + b]) << (24 * b)
+            rq.append(rqw)
         return base, rqb, cw
 
     def add_norm(n):
@@ -91,8 +108,14 @@ def compile_llm(q: IntLlama) -> Images:
     # classifier / embedding (shared int8 rows)
     wcls_base, wcls_rq, wcls_cw = add_matrix(q.WCLS, q.ML, np.zeros(len(q.ML), np.int64))
     emb_rq = len(rq)
-    for r in range(len(q.ME)):
-        rq.append(((int(q.SE[r]) & 0x7F) << 17) | (int(q.ME[r]) & 0x1FFFF))
+    V = len(q.ME)
+    for g in range(-(-V // nb)):
+        rqw = 0
+        for b in range(nb):
+            r = g * nb + b
+            if r < V:
+                rqw |= rq_entry(q.ME[r], q.SE[r]) << (24 * b)
+        rq.append(rqw)
 
     def emit(t, **kw):
         prog.append(pack(**kw))
@@ -135,13 +158,13 @@ def compile_llm(q: IntLlama) -> Images:
                   EXPF=p.EXPF, RECF=p.RECF, DIM=dim, KVD=kv, HID=hid, NL=c.n_layers, NH=c.n_heads,
                   NKVH=c.n_kv_heads, KVMUL=c.kv_mul, HS=hs, SEQ=c.seq_len, VOCAB=c.vocab_size,
                   DIVM=q.DIVM, DIVS=q.DIVS, EPS=q.EPS, SLSH=q.SLSH, AOFF=q.AOFF, N_ACT=n_act,
-                  N_PROG=len(prog), N_W=len(wrom), N_RQ=len(rq), N_NC=len(nc), N_SILU=len(silu),
-                  IW=IW, lay=lay)
+                  N_PROG=len(prog), N_W=len(wrom), N_RQ=len(rq), N_NC=-(-len(nc) // 8) * 8, N_SILU=len(silu),
+                  IW=IW, lay=lay, NB=nb, AP=ap, HW=hs // P_LANES, NPASS=c.n_heads // ap, KSL=kv // P_LANES, WPC=wpc)
     rsq = [int(v) for v in q.RSQ]
     exp2 = [int(v) for v in q.EXP2]
     cos = [int(v) & 0xFFFF for v in q.COS.reshape(-1)]
     sin = [int(v) & 0xFFFF for v in q.SIN.reshape(-1)]
-    stats = dict(weight_rom_bits=len(wrom) * 64, rq_rom_bits=len(rq) * 24, nc_bits=len(nc) * 16,
+    stats = dict(weight_rom_bits=len(wrom) * 64 * nb, rq_rom_bits=len(rq) * 24 * nb, nc_bits=len(nc) * 16,
                  silu_bits=len(silu) * 16, rsq_bits=len(rsq) * 25, exp_bits=len(exp2) * 16,
                  rope_bits=2 * len(cos) * 16, prog_bits=len(prog) * IW,
                  kv_cache_bits=2 * c.n_layers * c.seq_len * kv * AB, act_bits=n_act * AB,
@@ -158,14 +181,15 @@ def write_images(im: Images, outdir: str):
             f.writelines(f"{v:0{nd}x}\n" for v in vals)
 
     wr("prog.hex", im.prog, IW)
-    wr("wrom.hex", im.wrom, 64)
-    wr("rq.hex", im.rq, 24)
-    wr("nc.hex", im.nc, 16)
+    wr("wrom.hex", im.wrom, 64 * im.params["NB"])
+    wr("rq.hex", im.rq, 24 * im.params["NB"])
+    nc = im.nc + [0] * (-len(im.nc) % 8)
+    wr("nc.hex", [sum(nc[i + k] << (16 * k) for k in range(8)) for i in range(0, len(nc), 8)], 128)
     wr("silu.hex", im.silu, 16)
     wr("rsq.hex", im.rsq, 25)
     wr("exp2.hex", im.exp2, 16)
-    wr("cos.hex", im.cos, 16)
-    wr("sin.hex", im.sin, 16)
+    wr("cos.hex", [sum(im.cos[i + k] << (16 * k) for k in range(4)) for i in range(0, len(im.cos), 4)], 64)
+    wr("sin.hex", [sum(im.sin[i + k] << (16 * k) for k in range(4)) for i in range(0, len(im.sin), 4)], 64)
     with open(os.path.join(outdir, "program.txt"), "w") as f:
         for i, t in enumerate(im.prog_text):
             f.write(f"{i:3d}: {t}\n")

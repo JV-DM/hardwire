@@ -61,13 +61,13 @@ endmodule
 """
 
 
-def build(model_bin, tok_bin, out, params=Params()):
+def build(model_bin, tok_bin, out, params=Params(), nb=1, ap=1, wpc=1):
     W = load_llama2c(model_bin)
     T = Tokenizer(tok_bin, W.cfg.vocab_size)
     calib = [[1], T.encode("Tom and"), T.encode("The dog")]
     q = IntLlama(W, calib, params)
     assert np.array_equal(q.EMB, q.WCLS), "engine assumes shared embedding/classifier weights"
-    im = compile_llm(q)
+    im = compile_llm(q, nb=nb, ap=ap, wpc=wpc)
     os.makedirs(out, exist_ok=True)
     write_images(im, out)
     open(os.path.join(out, "llm_engine.v"), "w").write(gen_engine(im.params))
@@ -130,9 +130,13 @@ def main(argv=None):
     ap.add_argument("--steps", type=int, default=64)
     ap.add_argument("--sim", default="verilator", choices=["verilator", "iverilog"])
     ap.add_argument("--wbits", type=int, default=8, help="transformer weight bits (2 = ternary)")
+    ap.add_argument("--banks", type=int, default=1, help="weight-ROM banks, each with an 8-lane MAC")
+    ap.add_argument("--heads", type=int, default=1, help="attention heads processed in parallel")
+    ap.add_argument("--wpc", type=int, default=1, help="attention words (8 values) per head per cycle")
     args = ap.parse_args(argv)
-    W, T, q, im = build(args.model, args.tokenizer, args.out, Params(WB=args.wbits))
+    W, T, q, im = build(args.model, args.tokenizer, args.out, Params(WB=args.wbits), nb=args.banks, ap=args.heads, wpc=args.wpc)
     prompt = T.encode(args.prompt) if args.prompt else [1]
+    print(f"[hardwire-llm] banks={args.banks} heads-in-parallel={args.heads}")
     print(f"[hardwire-llm] {W.n_params()} parameters, program {len(im.prog)} instructions, "
           f"weight ROM {im.stats['weight_rom_bits'] / 1e6:.2f} Mbit")
     gold = golden_run(q, prompt, args.steps)
