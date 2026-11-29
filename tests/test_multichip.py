@@ -44,7 +44,23 @@ def main():
         assert max(d.area["total_mm2"] for d in p.dies) <= maxd + 1e-6
         print(f"{spec} on {node}: {len(p.dies)} dies, all weights placed, every die <= {maxd} mm², "
               f"{p.totals['tokens_per_s_one_user']:,.0f} tokens/s")
+    # wafer-scale: one base layout, every region the same footprint, Kimi K2 ternary fits one wafer
+    p = M.plan(M.load_shape("kimi-k2"), "n3", 2, wafer=True)
+    w = p.wafer
+    assert w["fits"] and w["fields_on_wafer"] >= w["regions_used"]
+    assert len({json_cfg(d.config) for d in p.dies}) == 1
+    assert len({round(d.area["total_mm2"], 6) for d in p.dies}) == 1
+    assert 0 < w["yield_estimate"] < 1 and p.totals["power_w_busy"] > p.totals["leakage_w"]
+    fields = M.wafer_fields()
+    r = M.WAFER["diameter_mm"] / 2 - M.WAFER["edge_exclusion_mm"]
+    assert all((abs(x) + 13) ** 2 + (abs(y) + 16.5) ** 2 <= r * r + 1e-6 for x, y in fields)
+    print(f"wafer: kimi-k2 ternary at 3 nm on {w['regions_used']} of {w['fields_on_wafer']} fields, "
+          f"estimated yield {100 * w['yield_estimate']:.0f}%")
     print("OK")
+
+
+def json_cfg(c):
+    return tuple(sorted(c.items()))
 
 
 if __name__ == "__main__":

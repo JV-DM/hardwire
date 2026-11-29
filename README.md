@@ -26,7 +26,7 @@ weights ──► plan ──► compile ──► verify ──► ROM layouts 
 
 | | status |
 |---|---|
-| Plan any Llama / Mistral / Qwen / Mixtral / DeepSeek-V3 / Kimi K2 model on 1–100+ chips | ✅ `hardwire plan` |
+| Plan any Llama / Mistral / Qwen / Mixtral / DeepSeek-V3 / Kimi K2 model on 1–100+ chips, or on one wafer | ✅ `hardwire plan` (`--wafer`) |
 | Llama-style LLM → chip RTL that generates text, bit-exact with the reference model | ✅ `hardwire chip` |
 | Weights as mask-ROM layout (IHP 130 nm), DRC-clean and LVS-matched with IHP's own rule decks | ✅ |
 | ROM read timing from transistor-level simulation (IHP models, slow/typical/fast corners) | ✅ |
@@ -53,11 +53,14 @@ lists what each step needs and how to install it.
 hardwire plan llama-3.1-8b --node n7          # 8B model on 7 nm
 hardwire plan kimi-k2 --node n3 --wbits 2      # 1-trillion-parameter model, ternary weights, 3 nm
 hardwire plan path/to/config.json --node n5    # any Hugging Face model config
+hardwire plan kimi-k2 --node n3 --wbits 2 --wafer   # the whole 1T model on one 300 mm wafer
 ```
 
 Example result for Kimi K2 (1.03T parameters) on 3 nm with ternary weights: **32 chips**
 of up to about 615 mm² each, 19,400 mm² of silicon in total, about 1,350 tokens/s for one
-user and up to 31,000 tokens/s across many users. These figures are estimates; see
+user and up to 31,000 tokens/s across many users. With `--wafer` the same model fits on
+**one 300 mm wafer** (36 of its 64 fields), at about 1,640 tokens/s for one user and an
+estimated 180–270 W. These figures are estimates; see
 [docs/planning.md](docs/planning.md) for what is measured and what is assumed.
 
 **2. Build a chip package for a small LLM** (minutes)

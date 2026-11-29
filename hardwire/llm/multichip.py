@@ -50,12 +50,31 @@ NODES = {
 
 # chip-to-chip links: latency per hop and payload bandwidth
 LINKS = {
-    "package": dict(label="dies in one package (die-to-die)", latency_ns=20.0, gbps=512.0),
-    "board": dict(label="chips on one board (SerDes)", latency_ns=200.0, gbps=112.0),
-    "cards": dict(label="cards in a server (PCIe/Ethernet class)", latency_ns=1500.0, gbps=50.0),
+    "wafer": dict(label="regions on one wafer (stitched wires)", latency_ns=2.0, gbps=4096.0, pj_bit=0.15),
+    "package": dict(label="dies in one package (die-to-die)", latency_ns=20.0, gbps=512.0, pj_bit=0.5),
+    "board": dict(label="chips on one board (SerDes)", latency_ns=200.0, gbps=112.0, pj_bit=3.0),
+    "cards": dict(label="cards in a server (PCIe/Ethernet class)", latency_ns=1500.0, gbps=50.0, pj_bit=10.0),
 }
 
 RETICLE_MM2 = 26 * 33           # largest exposure field; practical dies stay below it
+
+# Energy (pJ) and leakage, order-of-magnitude estimates. 130 nm ROM read from the bitline
+# characterization (C*V^2 of a 256-row bitline); other values scaled from published 45 nm
+# operation energies (Horowitz, ISSCC 2014) with conservative node factors. mac_* includes the
+# local operand movement; OVERHEAD multiplies the dynamic energy for clock tree, control and wires.
+ENERGY = {
+    "ihp130": dict(mac8=1.0, mac4=0.5, mac2=0.25, rom_bit=0.10, sram_bit=0.50, leak_w_mm2=0.0003, d0=0.10),
+    "n28": dict(mac8=0.25, mac4=0.12, mac2=0.06, rom_bit=0.030, sram_bit=0.10, leak_w_mm2=0.003, d0=0.05),
+    "n7": dict(mac8=0.10, mac4=0.05, mac2=0.025, rom_bit=0.012, sram_bit=0.04, leak_w_mm2=0.006, d0=0.09),
+    "n5": dict(mac8=0.08, mac4=0.04, mac2=0.020, rom_bit=0.010, sram_bit=0.035, leak_w_mm2=0.007, d0=0.10),
+    "n3": dict(mac8=0.07, mac4=0.035, mac2=0.017, rom_bit=0.009, sram_bit=0.030, leak_w_mm2=0.008, d0=0.10),
+}
+OVERHEAD = 2.0
+
+# wafer-scale integration: regions are reticle fields joined by wires stitched across the scribe
+# lines (as Cerebras does with TSMC), so neighbouring regions talk through on-wafer wires
+WAFER = dict(diameter_mm=300.0, edge_exclusion_mm=3.0, field_w_mm=26.0, field_h_mm=33.0, stitch_margin_mm=0.5,
+             region_io_mm2=1.0)
 
 
 # ------------------------------------------------------------------ model shapes
@@ -268,6 +287,27 @@ def _attn_cycles(ops, ap, wpc, ppc, pos):
     return t
 
 
+def op_work(ops, pos, lane_bits, kv_bits, head=False):
+    """per-token work of a list of ops: MACs, ROM bits read, KV bits read, vector element ops"""
+    mac = rom = kv = vec = 0
+    for o in ops:
+        k = o[0]
+        if k == "mv":
+            n = o[1] * o[2]
+            mac += n
+            rom += n * lane_bits
+        elif k == "attn":
+            H, qk, v = o[1], o[2], o[3]
+            mac += H * (pos + 1) * (qk + v)
+        elif k == "kv":
+            kv += o[1] * (pos + 1) * kv_bits
+        elif k == "norm":
+            vec += 2 * o[1]
+        else:
+            vec += o[1]
+    return mac, rom, kv, vec
+
+
 def die_cycles(ops, cfg, pos):
     """cycles for one token at position pos on a die running `ops` with engine config `cfg`."""
     return _cyc_parts(ops, cfg["banks"], cfg["rows"], pos) + \
@@ -351,11 +391,39 @@ class Plan:
     dies: List[Die]
     totals: Dict
     notes: List[str]
+    wafer: Optional[Dict] = None
+
+
+def wafer_fields(diameter_mm=300.0, edge_mm=3.0, fw=26.0, fh=33.0):
+    """reticle-field positions (centres, mm) that lie entirely inside the usable wafer circle,
+    on the grid offset (centred or half-shifted) that fits the most fields"""
+    r = diameter_mm / 2 - edge_mm
+    best = []
+    for ox in (0.0, fw / 2):
+        for oy in (0.0, fh / 2):
+            pts = []
+            n = int(r // min(fw, fh)) + 2
+            for i in range(-n, n + 1):
+                for j in range(-n, n + 1):
+                    cx, cy = i * fw + ox, j * fh + oy
+                    corners = [(cx + sx * fw / 2, cy + sy * fh / 2) for sx in (-1, 1) for sy in (-1, 1)]
+                    if all(x * x + y * y <= r * r for x, y in corners):
+                        pts.append((cx, cy))
+            if len(pts) > len(best):
+                best = pts
+    return best
 
 
 def plan(shape: Shape, node="n5", wbits=4, head_bits=8, kv_bits=12, users=1, max_die_mm2=800.0,
-         link="board", logic_fraction=0.25, clock_mhz=None, objective="balanced") -> Plan:
-    N = NODES[node]
+         link="board", logic_fraction=0.25, clock_mhz=None, objective="balanced", wafer=False,
+         defect_density=None) -> Plan:
+    N = dict(NODES[node])
+    if wafer:
+        link = "wafer"
+        fw, fh, mg = WAFER["field_w_mm"], WAFER["field_h_mm"], WAFER["stitch_margin_mm"]
+        max_die_mm2 = min(max_die_mm2, (fw - 2 * mg) * (fh - 2 * mg))
+        N["io_mm2"] = WAFER["region_io_mm2"]
+        N["rom"] = N["rom"] * 72 / 64            # SECDED ECC on every 64-bit ROM word
     L = LINKS[link]
     lane = 2 if wbits <= 2 else 4 if wbits <= 4 else 8
     clk = (clock_mhz or N["clock_mhz"]) * 1e6
@@ -454,6 +522,24 @@ def plan(shape: Shape, node="n5", wbits=4, head_bits=8, kv_bits=12, users=1, max
         logic = logic130 * N["logic"]
         d.area = dict(rom_mm2=rom_um2 / 1e6, kv_mm2=kv_um2 / 1e6, logic_mm2=logic / 1e6, io_mm2=N["io_mm2"],
                       total_mm2=(rom_um2 + kv_um2 + logic) / 1e6 + N["io_mm2"])
+    # ---- wafer: every region is exposed from the same base reticle, so all regions share one
+    # engine configuration and one footprint; only the weight via layer differs per region
+    if wafer:
+        min_free = min(usable * 1e6 - d.rom_bits * N["rom"] - d.kv_bits * N["sram"] for d in dies)
+        heavy = max(dies, key=lambda d: d.cycles)
+        best = _best_config(heavy.ops, max(min_free, 0) / N["logic"], wbits, shape.seq_len, shape.n_heads, objective)
+        if best is None:
+            raise SystemExit("no common engine fits every region; raise --logic-fraction")
+        _, logic130, cfg = best
+        logic = logic130 * N["logic"]
+        for d in dies:
+            d.config = cfg
+            d.cycles = die_cycles(d.ops, cfg, shape.seq_len // 2)
+            d.area["logic_mm2"] = logic / 1e6
+        foot = max(d.area["rom_mm2"] + d.area["kv_mm2"] for d in dies) + logic / 1e6 + N["io_mm2"]
+        for d in dies:
+            d.area["total_mm2"] = foot                     # same footprint in every field
+
     # ---- one token through the system
     act_bits = shape.dim * 20
     hop_s = L["latency_ns"] * 1e-9 + act_bits / (L["gbps"] * 1e9)
@@ -496,6 +582,49 @@ def plan(shape: Shape, node="n5", wbits=4, head_bits=8, kv_bits=12, users=1, max
         distinct_engine_configs=len({json.dumps(d.config, sort_keys=True) for d in dies}),
     )
     totals["tokens_per_s_all_users"] = min(users * totals["tokens_per_s_one_user"], totals["pipeline_limit_tokens_per_s"])
+    # ---- energy per token and power (estimates; see ENERGY)
+    E = ENERGY[node]
+    emac = E[f"mac{lane}"]
+    mac = rom = kvb = vec = 0
+    for d in dies:
+        m_, r_, k_, v_ = op_work(d.ops, pos, lane, kv_bits)
+        mac, rom, kvb, vec = mac + m_, rom + r_, kvb + k_, vec + v_
+    e_pj = OVERHEAD * (mac * emac + rom * E["rom_bit"] * (72 / 64 if wafer else 1) + kvb * E["sram_bit"]
+                       + vec * E["mac8"]) + totals["link_bits_per_token"] * L["pj_bit"]
+    leak_w = tot_area * E["leak_w_mm2"]
+    totals.update(energy_mj_per_token=e_pj * 1e-9, leakage_w=leak_w,
+                  power_w_one_user=e_pj * 1e-12 * totals["tokens_per_s_one_user"] + leak_w,
+                  power_w_busy=e_pj * 1e-12 * totals["pipeline_limit_tokens_per_s"] + leak_w)
+    wafer_info = None
+    if wafer:
+        fields = wafer_fields(WAFER["diameter_mm"], WAFER["edge_exclusion_mm"], WAFER["field_w_mm"], WAFER["field_h_mm"])
+        d0 = defect_density if defect_density is not None else E["d0"]
+        region_cm2 = dies[0].area["total_mm2"] / 100
+        defects = d0 * region_cm2 * n
+        # killers: (a) the 1% of each region with no redundancy (sequencer, link control - triplicated
+        # would make this negligible; counted here untriplicated), (b) two defects in the same
+        # ECC group of 72 ROM sub-arrays (one bit of every codeword per sub-array)
+        unprot_cm2 = 0.01 * region_cm2 * n
+        rom_cm2 = sum(d.area["rom_mm2"] for d in dies) / 100
+        group_cm2 = 72 * 0.03 / 100                       # 72 sub-arrays of ~0.03 mm2 (256 x 128 bits)
+        groups = rom_cm2 / group_cm2
+        lam_g = d0 * group_cm2
+        p_double = 1 - math.exp(-lam_g) * (1 + lam_g)
+        killers = d0 * unprot_cm2 + groups * p_double
+        wafer_info = dict(
+            fields_on_wafer=len(fields), regions_used=n, fits=n <= len(fields),
+            wafers_needed=math.ceil(n / len(fields)), field_mm=(WAFER["field_w_mm"], WAFER["field_h_mm"]),
+            region_mm2=dies[0].area["total_mm2"], used_mm2=n * dies[0].area["total_mm2"],
+            defect_density_per_cm2=d0, expected_defects=defects, expected_killer_defects=killers,
+            yield_estimate=math.exp(-killers), rom_ecc="SECDED (72,64), each codeword spread over 72 sub-arrays",
+            spares="1 spare MAC per 16 banks, 1 spare attention unit per region, SRAM row/column repair",
+            reticles_base=1, reticles_weights=n,
+            layout=[dict(region=i, x_mm=fields[i][0], y_mm=fields[i][1]) for i in range(min(n, len(fields)))])
+        order = sorted(range(len(fields)), key=lambda k: (round(fields[k][1], 3),
+                       fields[k][0] if int(round((fields[k][1] - min(f[1] for f in fields)) / WAFER["field_h_mm"])) % 2 == 0
+                       else -fields[k][0]))
+        wafer_info["layout"] = [dict(region=i, x_mm=fields[order[i]][0], y_mm=fields[order[i]][1])
+                                for i in range(min(n, len(fields)))]
     if users > 1:
         notes.append(f"KV cache sized for {users} concurrent users ({users}x context storage)")
     if not N["measured"]:
@@ -504,7 +633,7 @@ def plan(shape: Shape, node="n5", wbits=4, head_bits=8, kv_bits=12, users=1, max
         notes.append("mixture-of-experts and latent-attention (MLA) cycle counts are estimates: the generated "
                      "engine implements standard attention and dense FFN layers today")
     return Plan(shape.name, node, link, wbits, head_bits, kv_bits, shape.seq_len, users, max_die_mm2,
-                n_params(shape), active_params(shape), dies, totals, notes)
+                n_params(shape), active_params(shape), dies, totals, notes, wafer_info)
 
 
 # ------------------------------------------------------------------ report
@@ -523,7 +652,7 @@ def report_md(p: Plan) -> str:
     t = p.totals
     N = NODES[p.node]
     L = LINKS[p.link]
-    lines = [f"# Chip plan: {p.model}", "",
+    lines = [f"# {'Wafer' if p.wafer else 'Chip'} plan: {p.model}", "",
              f"- Model: {_fmt_n(p.params)} parameters ({_fmt_n(p.active_params)} used per token)",
              f"- Process: {N['label']}, {t['clock_mhz']:.0f} MHz; dies at most {p.max_die_mm2:.0f} mm²",
              f"- Weights: {p.wbits}-bit ({'ternary' if p.wbits <= 2 else 'int' + str(p.wbits)}), "
@@ -532,8 +661,8 @@ def report_md(p: Plan) -> str:
              f"- Links: {L['label']} ({L['latency_ns']:.0f} ns, {L['gbps']:.0f} Gbit/s per hop)", "",
              "## Result", "",
              f"| | |", "|---|---|",
-             f"| Dies | **{t['dies']}** |",
-             f"| Total silicon | {t['silicon_mm2']:,.0f} mm² (largest die {t['largest_die_mm2']:.0f} mm²) |",
+             f"| {'Regions on the wafer' if p.wafer else 'Dies'} | **{t['dies']}** |",
+             f"| Total silicon | {t['silicon_mm2']:,.0f} mm² (largest {'region' if p.wafer else 'die'} {t['largest_die_mm2']:.0f} mm²) |",
              f"| Area split | weights ROM {t['rom_mm2']:,.0f} mm² · KV cache {t['kv_mm2']:,.0f} mm² · "
              f"logic {t['logic_mm2']:,.0f} mm² · I/O {t['io_mm2']:,.0f} mm² |",
              f"| Speed, one user | **{_tps(t['tokens_per_s_one_user'])} tokens/s** "
@@ -543,7 +672,22 @@ def report_md(p: Plan) -> str:
              f"different user; each user needs its own KV cache, set with --users) |",
              f"| Data between dies | {t['link_bits_per_token'] / 8 / 1024:,.1f} KiB per token |",
              f"| Different engine layouts | {t['distinct_engine_configs']} (dies with the same layout differ "
-             f"only in their ROM via mask) |", ""]
+             f"only in their ROM via mask) |",
+             f"| Power (estimate) | {t['power_w_one_user']:,.0f} W serving one user, {t['power_w_busy']:,.0f} W with every "
+             f"die busy ({t['energy_mj_per_token']:.2f} mJ per token + {t['leakage_w']:,.0f} W leakage) |", ""]
+    w = p.wafer
+    if w:
+        lines += ["## Wafer", "",
+                  "| | |", "|---|---|",
+                  f"| Fits on one {WAFER['diameter_mm']:.0f} mm wafer | **{'yes' if w['fits'] else 'no: ' + str(w['wafers_needed']) + ' wafers'}**: "
+                  f"{w['regions_used']} of {w['fields_on_wafer']} reticle fields ({w['field_mm'][0]:.0f} × {w['field_mm'][1]:.0f} mm) used |",
+                  f"| Region size | {w['region_mm2']:.0f} mm² each, identical base layout; {w['used_mm2']:,.0f} mm² in use |",
+                  f"| Links | neighbouring regions joined by wires stitched across the scribe lines |",
+                  f"| Defects | about {w['expected_defects']:.0f} per wafer at {w['defect_density_per_cm2']:.2f}/cm²; "
+                  f"repaired by ROM ECC ({w['rom_ecc']}) and spares ({w['spares']}) |",
+                  f"| Estimated good wafers | **{100 * w['yield_estimate']:.0f}%** ({w['expected_killer_defects']:.2f} unrepairable defects expected per wafer) |",
+                  f"| Reticles | {w['reticles_base']} base reticle set stepped over every field + {w['reticles_weights']} "
+                  f"weight-via reticles (one per region: each region holds different weights) |", ""]
     if p.notes:
         lines += ["## Notes", ""] + [f"- {n}" for n in p.notes] + [""]
     lines += ["## Dies", "", "| die | holds | weights | ROM mm² | KV mm² | logic mm² | total mm² | engine | cycles/token |",
@@ -559,6 +703,35 @@ def report_md(p: Plan) -> str:
         if len(p.dies) > 40 and d.index == 19:
             lines.append(f"| … | {len(p.dies) - 30} more dies | | | | | | | |")
     return "\n".join(lines) + "\n"
+
+
+def wafer_svg(p: Plan) -> str:
+    """map of the wafer: usable circle, reticle fields, region numbers in pipeline order"""
+    w = p.wafer
+    R = WAFER["diameter_mm"] / 2
+    fw, fh = WAFER["field_w_mm"], WAFER["field_h_mm"]
+    sc = 2.0
+    size = 2 * R * sc + 40
+    cx = cy = size / 2
+    out = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{size:.0f}" height="{size:.0f}" '
+           f'viewBox="0 0 {size:.0f} {size:.0f}" font-family="sans-serif">',
+           f'<circle cx="{cx}" cy="{cy}" r="{R * sc}" fill="#F1EFE8" stroke="#5F5E5A"/>']
+    used = {(round(r["x_mm"], 2), round(r["y_mm"], 2)): r["region"] for r in w["layout"]}
+    for (x, y) in wafer_fields(WAFER["diameter_mm"], WAFER["edge_exclusion_mm"], fw, fh):
+        k = used.get((round(x, 2), round(y, 2)))
+        fill = "#CECBF6" if k is not None else "#FFFFFF"
+        if k is not None and (k == 0 or k == p.totals["dies"] - 1):
+            fill = "#F5C4B3"
+        X, Y = cx + (x - fw / 2) * sc, cy + (y - fh / 2) * sc
+        out.append(f'<rect x="{X:.1f}" y="{Y:.1f}" width="{fw * sc:.1f}" height="{fh * sc:.1f}" fill="{fill}" '
+                   f'stroke="#888780" stroke-width="0.6"/>')
+        if k is not None:
+            out.append(f'<text x="{X + fw * sc / 2:.1f}" y="{Y + fh * sc / 2 + 5:.1f}" font-size="14" '
+                       f'text-anchor="middle" fill="#26215C">{k}</text>')
+    pts = " ".join(f"{cx + r['x_mm'] * sc:.1f},{cy + r['y_mm'] * sc:.1f}" for r in w["layout"])
+    out.append(f'<polyline points="{pts}" fill="none" stroke="#D85A30" stroke-width="1.2" stroke-opacity="0.7"/>')
+    out.append("</svg>")
+    return "\n".join(out)
 
 
 def to_json(p: Plan) -> dict:
@@ -583,17 +756,21 @@ def main(argv=None):
     ap.add_argument("--clock-mhz", type=float, default=None)
     ap.add_argument("--objective", default="balanced", choices=["balanced", "fastest", "smallest"],
                     help="engine size per die: balanced = smallest logic within 80%% of the fastest")
+    ap.add_argument("--wafer", action="store_true", help="wafer-scale: all regions on one 300 mm wafer")
+    ap.add_argument("--defect-density", type=float, default=None, help="defects per cm² for the yield estimate")
     ap.add_argument("-o", "--out", default=None, help="write plan.md and plan.json to this folder")
     a = ap.parse_args(argv)
     s = load_shape(a.model, a.context)
     p = plan(s, a.node, a.wbits, a.head_bits, a.kv_bits, a.users, a.max_die, a.link, a.logic_fraction, a.clock_mhz,
-             a.objective)
+             a.objective, wafer=a.wafer, defect_density=a.defect_density)
     md = report_md(p)
     print(md)
     if a.out:
         os.makedirs(a.out, exist_ok=True)
         open(os.path.join(a.out, "plan.md"), "w").write(md)
         json.dump(to_json(p), open(os.path.join(a.out, "plan.json"), "w"), indent=1, default=float)
+        if p.wafer:
+            open(os.path.join(a.out, "wafer.svg"), "w").write(wafer_svg(p))
     return 0
 
 

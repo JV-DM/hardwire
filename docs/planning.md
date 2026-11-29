@@ -30,7 +30,9 @@ hardwire plan MODEL [--node n5] [--wbits 4] [--context 4096] [--users 1] [-o pla
 | `--link` | `package` (dies in one package), `board` (chips on a board) or `cards` (cards in a server) | `board` |
 | `--objective` | per-die engine size: `balanced` (smallest that reaches 80% of the fastest), `fastest`, `smallest` | `balanced` |
 | `--logic-fraction` | share of each die kept for compute when packing weights | 0.25 |
-| `-o DIR` | write `plan.md` and `plan.json` | |
+| `--wafer` | wafer-scale: put every region on one 300 mm wafer (see below) | off |
+| `--defect-density` | defects per cm² for the wafer yield estimate | node's |
+| `-o DIR` | write `plan.md`, `plan.json` (and `wafer.svg` with `--wafer`) | |
 
 ## Example: Kimi K2 (1 trillion parameters)
 
@@ -47,6 +49,57 @@ hardwire plan kimi-k2 --node n3 --wbits 2 --context 4096 --users 16
 | Total with 16 users | about 21,500 tokens/s (ceiling about 31,500 when every die is busy) |
 
 The same model with int4 weights on 5 nm needs 77 dies; Llama-3.1-8B on 7 nm needs 2.
+
+## Wafer-scale: the whole model on one wafer
+
+```bash
+hardwire plan kimi-k2 --node n3 --wbits 2 --wafer -o kimi_wafer
+```
+
+Instead of cutting the wafer into separate chips and wiring them together again on boards,
+the wafer stays whole. Each region is one reticle field (26 × 33 mm), and neighbouring
+regions are joined by wires drawn across the scribe lines between fields. Cerebras builds its
+wafer-scale processors this way with TSMC. Links become nearly free: about 2 ns and
+0.15 pJ/bit per hop, against 200 ns and 3 pJ/bit for chips on a board.
+
+| result for Kimi K2, ternary, 3 nm | |
+|---|---|
+| Regions | 36 of the 64 fields that fit on a 300 mm wafer |
+| Speed | about 1,640 tokens/s for one user (1,350 as 32 separate chips on boards) |
+| Power (estimate) | about 180 W for one user, about 270 W with every region busy |
+| Expected defects | about 22 per wafer, almost all repaired |
+| Estimated good wafers | about 78% |
+
+### What wafer mode changes
+
+- **One base layout.** Every field is exposed with the same reticle set, so every region gets
+  the same engine and the same footprint. Only the weight via layer differs per region, which
+  means one weight-via reticle per region (36 for Kimi K2).
+- **ECC on every ROM word.** Every 64-bit ROM word carries 8 check bits (SECDED). The 72 bits
+  of each codeword sit in 72 different ROM sub-arrays, so a defect that destroys a whole
+  sub-array costs at most one bit per codeword, and that bit is corrected. This adds 12.5%
+  to the ROM, which is why Kimi K2 needs 36 regions here instead of 32.
+- **Spares for the logic:** one spare multiply-accumulate unit per 16 banks, one spare
+  attention unit per region, and the usual row and column repair in the SRAM.
+- **Yield estimate.** A wafer fails only from defects nothing can repair: two defects in the
+  same 72-sub-array ECC group, or a defect in the 1% of each region with no redundancy
+  (the sequencer and link control). Defect densities follow TSMC's published figures
+  (about 0.1 per cm² at 5 nm).
+
+### When it does not fit
+
+If the regions outnumber the fields, the plan says how many wafers are needed: Kimi K2 with
+int4 weights at 5 nm needs two. Fewer weight bits, a smaller node or a shorter context bring
+it back to one.
+
+## Power
+
+Every plan now reports an estimated power: energy per token (multiply-accumulates, ROM bits
+read, KV-cache reads, vector work and link traffic) times tokens per second, plus leakage
+over all the silicon. The per-operation energies in `ENERGY` (`multichip.py`) are
+order-of-magnitude values: 130 nm ROM reads come from our bitline simulation, and the rest is
+scaled from published 45 nm figures, doubled for clock tree, control and wires. Treat the
+result as ±3×.
 
 ## How the split works
 
@@ -69,7 +122,9 @@ The same model with int4 weights on 5 nm needs 77 dies; Llama-3.1-8B on 7 nm nee
 | 28 / 7 / 5 / 3 nm areas and clocks | **estimates**, written out in `NODES` in `hardwire/llm/multichip.py` |
 | Expert routing | assumed balanced (each expert die gets its share of the active experts) |
 | Links | latency and bandwidth per hop from `LINKS` in `multichip.py` |
-| Power, cost | not modeled yet |
+| Power | estimate, ±3× (see Power above) |
+| Wafer yield | Poisson defect model with the repair scheme above; defect densities from TSMC's published figures |
+| Cost | not modeled yet |
 
 ## Single-chip planner
 

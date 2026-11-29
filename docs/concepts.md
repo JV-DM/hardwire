@@ -55,6 +55,15 @@ than that is split across several chips, called *dies*:
 Only the activation vector travels between dies, a few kilobytes per token. The weights
 never move. `hardwire plan` does this split and tells you the result.
 
+## Or one whole wafer
+
+The dies can also stay together on the wafer they were made on, connected by wires drawn
+across the gaps between them. That is *wafer-scale integration*: no packages, no boards,
+links that cost almost nothing. A 300 mm wafer holds 64 reticle-sized regions, enough for a
+1-trillion-parameter model with ternary weights at 3 nm. Every wafer has defects. The design
+survives them with error-correcting codes on the ROM and spare compute units, so a defect
+costs a corrected bit or a spare unit instead of the whole wafer (`hardwire plan --wafer`).
+
 ## How results are checked
 
 - **Bit-exact simulation:** the generated Verilog runs the model in a simulator. Every token
