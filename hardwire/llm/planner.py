@@ -1,6 +1,7 @@
 """Design-space planner for the banked LLM engine.
 
-Given a model, it predicts cycles per token for any (banks NB, heads in parallel AP),
+Given a model, it predicts cycles per token for any (banks NB, heads in parallel AP,
+words/positions per cycle WPC/PPC, activation rows per cycle R),
 estimates silicon area from measured unit areas, and picks the smallest
 configuration that meets a target speed.
 
@@ -24,6 +25,8 @@ AREA = dict(
     core_fixed=3.34e6,       # synthesized core with 1 bank + 1 head = 3.77 mm^2, minus those two units
     bank_unit=0.138e6,       # synthesized: 8-lane MAC + accumulator + requantization
     head_unit=None,          # filled from units.json when available
+    bank_row=57527,          # extra per activation row in a bank (synthesized R=4 bank: 0.311 mm^2)
+    vec_slice=1.415e6,       # one more 8-lane vector slice (norm, SiLU, RoPE, embedding) per extra row
     rom_um2_per_bit=1.5,     # mask ROM estimate (no open ROM compiler for SG13G2); range ~1-2
     sram_um2_per_bit=3.75,   # IHP SRAM macro (RM_IHPSG13_1P_2048x64), measured from its LEF
 )
@@ -57,25 +60,41 @@ def n_params(cfg):
     return c.vocab_size * c.dim + c.n_layers * (2 * c.dim * c.dim + 2 * c.dim * c.kv_dim + 3 * c.dim * c.hidden_dim)
 
 
-def cycles_per_token(cfg, nb: int, ap: int, pos: int, overhead: int = 0, wpc: int = 1) -> int:
+def cycles_per_token(cfg, nb: int, ap: int, pos: int, overhead: int = 0, wpc: int = 1, ppc: int = 1,
+                     rr: int = 1) -> int:
     """Exact cycle count of one token at position pos (matches the RTL state machine)."""
     d, kv, hid, L, V = cfg.dim, cfg.kv_dim, cfg.hidden_dim, cfg.n_layers, cfg.vocab_size
     hs = cfg.head_size
     HW, NPASS = hs // 8, cfg.n_heads // ap
-    cw = lambda cols: -(-cols // 8)
-    mv = lambda rows, cols: (-(-rows // nb)) * cw(cols) + 1
-    norm = 2 * (d // 8) + 1                        # 8 lanes: sum of squares, then normalize
-    attn = NPASS * (ap * HW + 2 * (pos + 1) * (HW // wpc) + 32 + ap * hs // 8)
-    layer = (norm + 1) + (mv(d, d) + 1) + (mv(kv, d) + 1) * 2 + (d // 8 + 1) + (kv // 8 + 1) + (kv // 8 + 1) \
-        + (attn + 1) + (mv(d, d) + 1) + (norm + 1) + (mv(hid, d) + 1) * 2 + (cw(hid) + 1) + (mv(d, hid) + 1)
-    total = 1 + (d // 8 + 1) + L * layer + (norm + 1) + (mv(V, d) + 1) + 2
+    vec = lambda n: -(-n // (8 * rr))                      # cycles for an n-value vector op
+    mv = lambda rows, cols: (-(-rows // nb)) * vec(cols) + 1
+    norm = 2 * vec(d) + 1
+    attn = NPASS * (ap * HW + 2 * (pos // ppc + 1) * (HW // wpc) + 32 + ap * hs // 8)
+    hidp = -(-hid // 8) * 8
+    layer = (norm + 1) + (mv(d, d) + 1) + (mv(kv, d) + 1) * 2 + (vec(d) + 1) + (vec(kv) + 1) + (kv // 8 + 1) \
+        + (attn + 1) + (mv(d, d) + 1) + (norm + 1) + (mv(hid, d) + 1) * 2 + (vec(hidp) + 1) + (mv(d, hidp) + 1)
+    total = 1 + (vec(d) + 1) + L * layer + (norm + 1) + (mv(V, d) + 1) + 2
     return total + overhead
 
 
-def mean_cycles(cfg, nb, ap, n_tokens=None, wpc=1):
-    """average over a full context (cycles grow linearly with position, so the mean is exact)"""
+def mean_cycles(cfg, nb, ap, n_tokens=None, wpc=1, ppc=1, rr=1):
+    """average over a full context"""
     n = n_tokens or cfg.seq_len
-    return (cycles_per_token(cfg, nb, ap, 0, wpc=wpc) + cycles_per_token(cfg, nb, ap, n - 1, wpc=wpc)) / 2
+    return sum(cycles_per_token(cfg, nb, ap, p, wpc=wpc, ppc=ppc, rr=rr) for p in range(0, n, max(1, n // 64))) / \
+        len(range(0, n, max(1, n // 64)))
+
+
+def breakdown(cfg, nb, ap, pos, wpc=1, ppc=1, rr=1):
+    """cycles per token split into matrix work, attention, and vector (elementwise) work"""
+    d, kv, hid, L, V, hs = cfg.dim, cfg.kv_dim, cfg.hidden_dim, cfg.n_layers, cfg.vocab_size, cfg.head_size
+    HW, NPASS = hs // 8, cfg.n_heads // ap
+    hidp = -(-hid // 8) * 8
+    vec = lambda n: -(-n // (8 * rr))
+    mv = lambda rows, cols: (-(-rows // nb)) * vec(cols) + 2
+    matrix = L * (2 * mv(d, d) + 2 * mv(kv, d) + 2 * mv(hid, d) + mv(d, hidp)) + mv(V, d)
+    attention = L * (NPASS * (ap * HW + 2 * (pos // ppc + 1) * (HW // wpc) + 32 + ap * hs // 8) + 1)
+    total = cycles_per_token(cfg, nb, ap, pos, wpc=wpc, ppc=ppc, rr=rr)
+    return dict(matrix=matrix, attention=attention, vector=total - matrix - attention, total=total)
 
 
 def memory_bits(cfg, wbits=8, ab=12, nb=1):
@@ -83,17 +102,18 @@ def memory_bits(cfg, wbits=8, ab=12, nb=1):
     rows_cols = [(c.dim, c.dim), (c.kv_dim, c.dim), (c.kv_dim, c.dim), (c.dim, c.dim),
                  (c.hidden_dim, c.dim), (c.hidden_dim, c.dim), (c.dim, c.hidden_dim)]
     pad = lambda r, k: (-(-r // nb) * nb) * (-(-k // 8) * 8)
-    w = c.n_layers * sum(pad(r, k) for r, k in rows_cols) + pad(c.vocab_size, c.dim)
-    # the engine stores weights in 8-bit lanes; low-bit weights could be packed (wbits per weight)
-    rom = w * wbits
+    # layer weights are packed at 2/4/8 bits per weight; the classifier/embedding ROM stays int8
+    lane = 2 if wbits <= 2 else 4 if wbits <= 4 else 8
+    rom = c.n_layers * sum(pad(r, k) for r, k in rows_cols) * lane + pad(c.vocab_size, c.dim) * 8
     kv = 2 * c.n_layers * c.seq_len * c.kv_dim * ab
     return dict(weight_rom_bits=rom, kv_sram_bits=kv)
 
 
-def area_um2(cfg, nb, ap, wbits=8, ab=12, wpc=1):
+def area_um2(cfg, nb, ap, wbits=8, ab=12, wpc=1, ppc=1, rr=1):
     m = memory_bits(cfg, wbits, ab, 1)   # real weights only: idle bank lanes need no ROM cells
     # a head unit's multipliers scale with the words it handles per cycle (upper bound)
-    logic = AREA["core_fixed"] + nb * AREA["bank_unit"] + ap * wpc * AREA["head_unit"]
+    logic = AREA["core_fixed"] + nb * (AREA["bank_unit"] + (rr - 1) * AREA["bank_row"]) \
+        + (rr - 1) * AREA["vec_slice"] + ap * wpc * ppc * AREA["head_unit"]
     rom = m["weight_rom_bits"] * AREA["rom_um2_per_bit"]
     sram = m["kv_sram_bits"] * AREA["sram_um2_per_bit"]
     return dict(logic=logic, rom=rom, kv_sram=sram, total=logic + rom + sram)
@@ -108,16 +128,21 @@ def sweep(cfg, clock_mhz=50.0, wbits=8, n_tokens=None):
     nbs = [2 ** k for k in range(0, 15)]
     aps = _divisors(cfg.n_heads)
     wpcs = _divisors(cfg.head_size // 8)
+    ppcs = [p for p in (1, 2, 4, 8, 16, 32) if cfg.seq_len % p == 0]
     for nb in nbs:
         if nb > max(cfg.vocab_size, cfg.hidden_dim) or nb > 16384:
             break
         for ap in aps:
             for wpc in wpcs:
-                cyc = mean_cycles(cfg, nb, ap, n_tokens, wpc)
-                a = area_um2(cfg, nb, ap, wbits, wpc=wpc)
-                out.append(dict(banks=nb, heads=ap, wpc=wpc, cycles=round(cyc), tokens_per_s=clock_mhz * 1e6 / cyc,
-                                area_mm2=a["total"] / 1e6, logic_mm2=a["logic"] / 1e6, rom_mm2=a["rom"] / 1e6,
-                                kv_mm2=a["kv_sram"] / 1e6))
+                for ppc in ppcs:
+                  for rr in (1, 2, 4, 8):
+                    if rr > 1 and 8 * rr > cfg.dim:
+                        break
+                    cyc = mean_cycles(cfg, nb, ap, n_tokens, wpc, ppc, rr)
+                    a = area_um2(cfg, nb, ap, wbits, wpc=wpc, ppc=ppc, rr=rr)
+                    out.append(dict(banks=nb, heads=ap, wpc=wpc, ppc=ppc, rows=rr, cycles=round(cyc),
+                                    tokens_per_s=clock_mhz * 1e6 / cyc, area_mm2=a["total"] / 1e6,
+                                    logic_mm2=a["logic"] / 1e6, rom_mm2=a["rom"] / 1e6, kv_mm2=a["kv_sram"] / 1e6))
     return out
 
 
@@ -150,7 +175,8 @@ def main(argv=None):
         cfg.seq_len = a.context
     print(f"{n_params(cfg) / 1e6:.2f}M parameters, context {cfg.seq_len}, {a.wbits}-bit weights, {a.clock_mhz:.0f} MHz")
     for r in pareto(sweep(cfg, a.clock_mhz, a.wbits)):
-        print(f"banks {r['banks']:5d} heads {r['heads']:3d} words/cycle {r['wpc']}: {r['tokens_per_s']:10,.0f} tok/s  "
+        print(f"banks {r['banks']:5d} heads {r['heads']:3d} words/cycle {r['wpc']} positions/cycle {r['ppc']:2d} rows {r['rows']}: "
+              f"{r['tokens_per_s']:10,.0f} tok/s  "
               f"{r['area_mm2']:7.1f} mm2 (logic {r['logic_mm2']:.1f}, ROM {r['rom_mm2']:.1f}, KV {r['kv_mm2']:.1f})")
     if a.target_tps:
         print("plan:", plan(cfg, a.target_tps, a.clock_mhz, a.wbits))

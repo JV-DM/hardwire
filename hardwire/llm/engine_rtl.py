@@ -25,14 +25,15 @@ TEMPLATE = r"""
 `default_nettype none
 module llm_engine #(parameter MEMDIR = "./")(
   // ---- big memories live outside the core (mask ROM / SRAM macros) ----
-  output wire [@WAW@-1:0] wrom_a,  input wire [@NB@*64-1:0] wrom_q,
+  output wire [@WAW@-1:0] wrom_a,  input wire [@NB@*@R@*8*@WBL@-1:0] wrom_q,   // transformer weights, WBL-bit lanes
+  output wire [@CAW@-1:0] crom_a,  input wire [@NB@*@R@*64-1:0] crom_q,        // int8 embedding / classifier rows
   output wire [@RQAW@-1:0] rq_a,   input wire [@NB@*24-1:0] rq_q,
-  output wire [@KVAW@-1:0] kv_a,   output wire kv_we,  output wire [@KSLW@-1:0] kv_sl,
+  output wire [@KVAW@-1:0] kv_a,   output wire kv_we,  output wire [@KSLW@-1:0] kv_sl,   // PPC positions per word
   output wire [8*@AB@-1:0] k_d,    output wire [8*@AB@-1:0] v_d,
-  input  wire [@KVD@*@AB@-1:0] k_q, input wire [@KVD@*@AB@-1:0] v_q,
-  output wire [@POSW@-1:0] sc_a,   output wire sc_we, output wire [@AP@*32-1:0] sc_d, input wire [@AP@*32-1:0] sc_q,
-  output wire [8*@SLAW@-1:0] silu_a, input wire [8*16-1:0] silu_q,
-  output wire [@ROAW@-1:0] rope_a, input wire [4*16-1:0] cos_q, input wire [4*16-1:0] sin_q,
+  input  wire [@PPC@*@KVD@*@AB@-1:0] k_q, input wire [@PPC@*@KVD@*@AB@-1:0] v_q,
+  output wire [@SCAW@-1:0] sc_a,   output wire sc_we, output wire [@AP@*@PPC@*32-1:0] sc_d, input wire [@AP@*@PPC@*32-1:0] sc_q,
+  output wire [@R@*8*@SLAW@-1:0] silu_a, input wire [@R@*8*16-1:0] silu_q,
+  output wire [@R@*@ROAW@-1:0] rope_a, input wire [@R@*4*16-1:0] cos_q, input wire [@R@*4*16-1:0] sin_q,
   input  wire        clk,
   input  wire        rst_n,
   input  wire        start,
@@ -46,11 +47,13 @@ module llm_engine #(parameter MEMDIR = "./")(
   localparam AB = @AB@, XW = @XW@, DIM = @DIM@, KVD = @KVD@, NH = @NH@, NKVH = @NKVH@, KVMUL = @KVMUL@;
   localparam HS = @HS@, HW = @HW@, SEQ = @SEQ@, RL = @RL@, MANT = @MANT@, NT = @NT@, ROPE_F = @ROPE_F@, UF = @UF@;
   localparam RECF = @RECF@, DIVM = @DIVM@, DIVS = @DIVS@, EPS = @EPS@, SLSH = @SLSH@, AOFF = @AOFF@;
-  localparam IW = @IW@, NB = @NB@, AP = @AP@, NPASS = @NPASS@, KSL = @KSL@, WPC = @WPC@;
+  localparam IW = @IW@, NB = @NB@, AP = @AP@, NPASS = @NPASS@, KSL = @KSL@, WPC = @WPC@, PPC = @PPC@, WBL = @WBL@;
+  localparam SEQG = SEQ / PPC, R = @R@;
+  localparam XROWS = ((DIM / 8 + R - 1) / R) * R;
 
   // ------------------------------------------------------------------ small read-only memories
   reg [IW-1:0]   prog  [0:@N_PROG@-1];
-  reg [8*16-1:0] ncrom [0:@N_NC@/8-1];       // norm gains, 8 per word
+  reg [8*16-1:0] ncrom [0:@N_NC@/8-1];       // norm gains, 8 per word (padded by R rows)
   reg [24:0]     rsqrom [0:(1<<MANT)-1];
   reg [15:0]     exprom [0:(1<<UF)-1];
   initial begin
@@ -61,11 +64,14 @@ module llm_engine #(parameter MEMDIR = "./")(
   end
 
   // ------------------------------------------------------------------ RAMs
-  reg [8*XW-1:0] xrow [0:DIM/8-1];             // residual stream, 8 values per row
-  localparam NROW = @N_ACT@ / 8;
+  reg [8*XW-1:0] xrow [0:XROWS-1];             // residual stream, 8 values per row
+  localparam NROW = @N_ACT@ / 8 + R;            // + R rows so R-row reads never leave the array
   reg [8*AB-1:0] actm [0:NROW-1];
   integer ii;
-  initial for (ii = 0; ii < NROW; ii = ii + 1) actm[ii] = 0;   // padding lanes read as zero
+  initial begin
+    for (ii = 0; ii < NROW; ii = ii + 1) actm[ii] = 0;   // padding lanes read as zero
+    for (ii = 0; ii < XROWS; ii = ii + 1) xrow[ii] = 0;
+  end
 
   // ------------------------------------------------------------------ instruction decode
   reg [11:0] pc;
@@ -111,7 +117,7 @@ module llm_engine #(parameter MEMDIR = "./")(
   reg [47:0] ss;
   reg [24:0] r;
   reg signed [AB-1:0] qreg [0:AP*HS-1];
-  reg signed [31:0] sacc [0:AP-1];
+  reg signed [31:0] sacc [0:AP*PPC-1];
   reg signed [31:0] smax [0:AP-1];
   reg [31:0] esum [0:AP-1];
   reg signed [47:0] num [0:AP*HS-1];
@@ -122,24 +128,33 @@ module llm_engine #(parameter MEMDIR = "./")(
   reg [@TOKW@-1:0] besti;
   integer k, a, b;
 
-  // ---------------- activation row-read ports (A: matvec / q / k / rope / h1, B: v / h3)
+  // ---------------- activation row-read ports: A (R rows: matvec / q / k / rope / h1), B (R rows: v / h3)
   reg [15:0] rowa_a, rowb_a;
   always @* begin
     case (st)
-      S_MV:    rowa_a = (f_a >> 3) + wi;
+      S_MV:    rowa_a = (f_a >> 3) + wi * R;
       S_AQ:    rowa_a = (f_a >> 3) + hp * (AP * HW) + i;
       S_KV:    rowa_a = (f_a >> 3) + i;
-      S_ROPE:  rowa_a = (f_a >> 3) + i;
-      S_SILU:  rowa_a = (f_a >> 3) + i;
+      S_ROPE:  rowa_a = (f_a >> 3) + i * R;
+      S_SILU:  rowa_a = (f_a >> 3) + i * R;
       default: rowa_a = 0;
     endcase
-    rowb_a = (f_c >> 3) + i;
+    rowb_a = (st == S_KV) ? ((f_c >> 3) + i) : ((f_c >> 3) + i * R);
   end
-  wire [8*AB-1:0] rowa = actm[rowa_a];
-  wire [8*AB-1:0] rowb = actm[rowb_a];
+  wire [8*AB-1:0] rowA [0:R-1];
+  wire [8*AB-1:0] rowB [0:R-1];
+  genvar gr;
+  generate for (gr = 0; gr < R; gr = gr + 1) begin : rport
+    assign rowA[gr] = actm[rowa_a + gr];
+    assign rowB[gr] = actm[rowb_a + gr];
+  end endgenerate
+  wire [8*AB-1:0] rowa = rowA[0];
+  wire [8*AB-1:0] rowb = rowB[0];
 
-  // ---------------- matvec datapath: NB banks x 8 lanes, all reading the same activation word
-  assign wrom_a = (st == S_EMB) ? (f_w + (tok / NB) * f_cw + i) : (f_w + i * f_cw + wi);
+  // ---------------- matvec datapath: NB banks x (8 x R) lanes, all reading the same R activation rows
+  assign wrom_a = f_w + i * f_cw + wi;
+  assign crom_a = (st == S_EMB) ? (f_w + (tok / NB) * f_cw + i) : (f_w + i * f_cw + wi);
+  wire use_c = (f_mode == @MODE_LOGITS@);
   assign rq_a = (st == S_EMB) ? (f_rq + tok / NB) : (f_rq + i);
   wire signed [63:0] bfin [0:NB-1];
   wire signed [63:0] bprod [0:NB-1];
@@ -147,11 +162,13 @@ module llm_engine #(parameter MEMDIR = "./")(
   genvar gb;
   generate for (gb = 0; gb < NB; gb = gb + 1) begin : bank
     reg signed [31:0] s;
-    integer kk;
+    integer kk, jj;
     always @* begin
       s = 0;
-      for (kk = 0; kk < 8; kk = kk + 1)
-        s = s + $signed(wrom_q[gb*64 + 8*kk +: 8]) * lane(rowa, kk);
+      for (jj = 0; jj < R; jj = jj + 1)
+        for (kk = 0; kk < 8; kk = kk + 1)
+          s = s + (use_c ? $signed(crom_q[gb*R*64 + jj*64 + 8*kk +: 8])
+                         : $signed(wrom_q[gb*R*8*WBL + jj*8*WBL + WBL*kk +: WBL])) * lane(rowA[jj], kk);
     end
     wire [23:0] rw = rq_q[gb*24 +: 24];
     assign bfin[gb] = acc[gb] + s;
@@ -159,57 +176,74 @@ module llm_engine #(parameter MEMDIR = "./")(
     assign bq[gb] = (bprod[gb] + ((rw[23:17] == 0) ? 64'sd0 : (64'sd1 <<< (rw[23:17] - 1)))) >>> rw[23:17];
   end endgenerate
 
-  // ---------------- embedding (row tok lives in bank tok % NB)
+  // ---------------- vector units: R rows x 8 lanes per cycle (embedding, rmsnorm, silu*h3, rope)
   wire [@NBW@-1:0] ebank = tok % NB;
-  wire [63:0] eword = wrom_q[ebank*64 +: 64];
   wire [23:0] erq = rq_q[ebank*24 +: 24];
-  wire [8*XW-1:0] emb_row;
-  // ---------------- rmsnorm (8 lanes)
-  wire [8*XW-1:0] xr = xrow[i];
-  wire [8*16-1:0] ncw = ncrom[(f_c >> 3) + i];
-  wire [8*AB-1:0] norm_row;
-  reg signed [47:0] sq8;
-  // ---------------- silu * h3 (8 lanes)
-  wire [8*AB-1:0] silu_row;
-  // ---------------- rope (4 pairs)
-  wire [8*AB-1:0] rope_row;
+  wire [8*XW-1:0] emb_row [0:R-1];
+  wire [8*AB-1:0] norm_row [0:R-1];
+  wire [8*AB-1:0] silu_row [0:R-1];
+  wire [8*AB-1:0] rope_row [0:R-1];
+  wire signed [47:0] sqr [0:R-1];
   genvar gl;
-  generate for (gl = 0; gl < 8; gl = gl + 1) begin : vl
-    // embedding lane
-    wire signed [7:0] ev8 = eword[8*gl +: 8];
-    wire signed [63:0] ep = ev8 * $signed({1'b0, erq[16:0]});
-    wire signed [63:0] eq = (ep + ((erq[23:17] == 0) ? 64'sd0 : (64'sd1 <<< (erq[23:17] - 1)))) >>> erq[23:17];
-    assign emb_row[XW*gl +: XW] = satxw(eq);
-    // norm lane
-    wire signed [XW-1:0] x = xr[XW*gl +: XW];
-    wire signed [63:0] tn = ($signed({{(64-XW){x[XW-1]}}, x}) * $signed({39'd0, r})) >>> (RL - NT);
-    wire signed [15:0] cn = ncw[16*gl +: 16];
-    wire signed [63:0] yn = (tn * cn + (64'sd1 <<< (f_S - 1))) >>> f_S;
-    assign norm_row[AB*gl +: AB] = satab(yn);
-    // silu lane
-    wire signed [AB-1:0] h1 = rowa[AB*gl +: AB];
-    wire signed [AB-1:0] h3 = rowb[AB*gl +: AB];
-    wire signed [17:0] sx = (h1 >>> SLSH) + AOFF;
-    assign silu_a[@SLAW@*gl +: @SLAW@] = f_lut + sx[15:0];
-    wire signed [15:0] sl = silu_q[16*gl +: 16];
-    wire signed [63:0] hp_ = sl * h3 * $signed({1'b0, f_M});
-    wire signed [63:0] hq = (hp_ + ((f_S == 0) ? 64'sd0 : (64'sd1 <<< (f_S - 1)))) >>> f_S;
-    assign silu_row[AB*gl +: AB] = satab(hq);
+  generate for (gr = 0; gr < R; gr = gr + 1) begin : vr
+    wire [63:0] eword = crom_q[ebank*R*64 + gr*64 +: 64];
+    wire [8*XW-1:0] xr = xrow[i*R + gr];
+    wire [8*16-1:0] ncw = ncrom[(f_c >> 3) + i*R + gr];
+    wire [8*AB-1:0] ra_row = rowA[gr];
+    wire [8*AB-1:0] rb_row = rowB[gr];
+    wire [8*XW-1:0] erow;
+    wire [8*AB-1:0] nrow, srow, prow;
+    assign emb_row[gr] = erow;
+    assign norm_row[gr] = nrow;
+    assign silu_row[gr] = srow;
+    assign rope_row[gr] = prow;
+    for (gl = 0; gl < 8; gl = gl + 1) begin : vl
+      // embedding lane
+      wire signed [7:0] ev8 = eword[8*gl +: 8];
+      wire signed [63:0] ep = ev8 * $signed({1'b0, erq[16:0]});
+      wire signed [63:0] eq = (ep + ((erq[23:17] == 0) ? 64'sd0 : (64'sd1 <<< (erq[23:17] - 1)))) >>> erq[23:17];
+      assign erow[XW*gl +: XW] = satxw(eq);
+      // norm lane
+      wire signed [XW-1:0] x = xr[XW*gl +: XW];
+      wire signed [63:0] tn = ($signed({{(64-XW){x[XW-1]}}, x}) * $signed({39'd0, r})) >>> (RL - NT);
+      wire signed [15:0] cn = ncw[16*gl +: 16];
+      wire signed [63:0] yn = (tn * cn + (64'sd1 <<< (f_S - 1))) >>> f_S;
+      assign nrow[AB*gl +: AB] = satab(yn);
+      // silu lane
+      wire signed [AB-1:0] h1 = ra_row[AB*gl +: AB];
+      wire signed [AB-1:0] h3 = rb_row[AB*gl +: AB];
+      wire signed [17:0] sx = (h1 >>> SLSH) + AOFF;
+      assign silu_a[@SLAW@*(gr*8 + gl) +: @SLAW@] = f_lut + sx[15:0];
+      wire signed [15:0] sl = silu_q[16*(gr*8 + gl) +: 16];
+      wire signed [63:0] hp_ = sl * h3 * $signed({1'b0, f_M});
+      wire signed [63:0] hq = (hp_ + ((f_S == 0) ? 64'sd0 : (64'sd1 <<< (f_S - 1)))) >>> f_S;
+      assign srow[AB*gl +: AB] = satab(hq);
+    end
+    for (gl = 0; gl < 4; gl = gl + 1) begin : rp
+      wire signed [AB-1:0] ra = ra_row[AB*(2*gl) +: AB];
+      wire signed [AB-1:0] rb = ra_row[AB*(2*gl+1) +: AB];
+      wire signed [15:0] rc = cos_q[gr*64 + 16*gl +: 16];
+      wire signed [15:0] rs = sin_q[gr*64 + 16*gl +: 16];
+      wire signed [63:0] r0 = (ra * rc - rb * rs + (64'sd1 <<< (ROPE_F - 1))) >>> ROPE_F;
+      wire signed [63:0] r1 = (ra * rs + rb * rc + (64'sd1 <<< (ROPE_F - 1))) >>> ROPE_F;
+      assign prow[AB*(2*gl) +: AB] = satab(r0);
+      assign prow[AB*(2*gl+1) +: AB] = satab(r1);
+    end
+    // rope table word: 4 consecutive frequencies of this row
+    assign rope_a[@ROAW@*gr +: @ROAW@] = pos * (HS/8) + (((i*R + gr)*8) % HS) / 8;
+    reg signed [47:0] sq;
+    integer kq;
+    always @* begin
+      sq = 0;
+      for (kq = 0; kq < 8; kq = kq + 1) sq = sq + xl(xr, kq) * xl(xr, kq);
+    end
+    assign sqr[gr] = sq;
   end endgenerate
-  generate for (gl = 0; gl < 4; gl = gl + 1) begin : rp
-    wire signed [AB-1:0] ra = rowa[AB*(2*gl) +: AB];
-    wire signed [AB-1:0] rb = rowa[AB*(2*gl+1) +: AB];
-    wire signed [15:0] rc = cos_q[16*gl +: 16];
-    wire signed [15:0] rs = sin_q[16*gl +: 16];
-    wire signed [63:0] r0 = (ra * rc - rb * rs + (64'sd1 <<< (ROPE_F - 1))) >>> ROPE_F;
-    wire signed [63:0] r1 = (ra * rs + rb * rc + (64'sd1 <<< (ROPE_F - 1))) >>> ROPE_F;
-    assign rope_row[AB*(2*gl) +: AB] = satab(r0);
-    assign rope_row[AB*(2*gl+1) +: AB] = satab(r1);
-  end endgenerate
-  integer kq;
+  reg signed [47:0] sq8;
+  integer kr;
   always @* begin
     sq8 = 0;
-    for (kq = 0; kq < 8; kq = kq + 1) sq8 = sq8 + xl(xr, kq) * xl(xr, kq);
+    for (kr = 0; kr < R; kr = kr + 1) sq8 = sq8 + sqr[kr];
   end
 
   // ---------------- rmsnorm: 1/sqrt from the sum of squares
@@ -220,43 +254,45 @@ module llm_engine #(parameter MEMDIR = "./")(
   wire [6:0]  ee = e0 + {6'd0, e0[0]};
   wire [63:0] mm = mean1 >> ee;
   wire [24:0] rnew = rsqrom[mm[MANT-1:0]] >> (ee >> 1);
-  // rope table word: 4 consecutive frequencies of this row
-  assign rope_a = pos * (HS/8) + ((i*8) % HS) / 8;
-
-  // ---------------- KV cache: one word per (layer, position) with all KV heads, written per 8-lane slice
-  assign kv_a = (st == S_KV) ? (f_l * SEQ + pos) : (f_l * SEQ + t);
+  // ---------------- KV cache: one word per (layer, group of PPC positions), all KV heads,
+  //                  written per 8-lane slice: slice = (pos % PPC) * KSL + i
+  assign kv_a = (st == S_KV) ? (f_l * SEQG + pos / PPC) : (f_l * SEQG + t);
   assign kv_we = (st == S_KV);
-  assign kv_sl = i;
+  assign kv_sl = (pos % PPC) * KSL + i;
   assign k_d = rowa;
   assign v_d = rowb;
 
-  // ---------------- attention: AP heads in parallel
-  wire signed [31:0] scnew [0:AP-1];
-  wire [15:0] ev [0:AP-1];
-  wire [WPC*8*AB-1:0] vword [0:AP-1];       // WPC words of V per head per cycle
-  genvar ga;
+  // ---------------- attention: AP heads x PPC positions in parallel (t counts groups of PPC positions)
+  wire signed [31:0] scnew [0:AP*PPC-1];
+  wire [15:0] ev [0:AP*PPC-1];
+  wire [WPC*8*AB-1:0] vword [0:AP*PPC-1];
+  genvar ga, gp;
   generate for (ga = 0; ga < AP; ga = ga + 1) begin : head
     wire [7:0] hh = hp * AP + ga;
     wire [7:0] kvh = hh / KVMUL;
     wire [15:0] slot = kvh * HW + w;
-    wire [WPC*8*AB-1:0] kword = k_q[slot*8*AB +: WPC*8*AB];
-    assign vword[ga] = v_q[slot*8*AB +: WPC*8*AB];
-    reg signed [31:0] part;
-    integer kk;
-    always @* begin
-      part = 0;
-      for (kk = 0; kk < 8*WPC; kk = kk + 1)
-        part = part + qreg[ga*HS + w*8 + kk] * $signed(kword[AB*kk +: AB]);
+    for (gp = 0; gp < PPC; gp = gp + 1) begin : pp
+      wire [WPC*8*AB-1:0] kword = k_q[gp*KVD*AB + slot*8*AB +: WPC*8*AB];
+      assign vword[ga*PPC + gp] = v_q[gp*KVD*AB + slot*8*AB +: WPC*8*AB];
+      reg signed [31:0] part;
+      integer kk;
+      always @* begin
+        part = 0;
+        for (kk = 0; kk < 8*WPC; kk = kk + 1)
+          part = part + qreg[ga*HS + w*8 + kk] * $signed(kword[AB*kk +: AB]);
+      end
+      assign scnew[ga*PPC + gp] = sacc[ga*PPC + gp] + part;
+      assign sc_d[(ga*PPC + gp)*32 +: 32] = scnew[ga*PPC + gp];
+      wire valid = (t * PPC + gp) <= pos;
+      wire signed [31:0] dsc = smax[ga] - $signed(sc_q[(ga*PPC + gp)*32 +: 32]);
+      wire [63:0] uu = ($signed({32'd0, dsc}) * $signed({1'b0, f_M})) >>> f_S;
+      wire [63:0] ip = uu >> UF;
+      assign ev[ga*PPC + gp] = (!valid || ip >= 16) ? 16'd0 : (exprom[uu[UF-1:0]] >> ip[4:0]);
     end
-    assign scnew[ga] = sacc[ga] + part;
-    assign sc_d[ga*32 +: 32] = scnew[ga];
-    wire signed [31:0] dsc = smax[ga] - $signed(sc_q[ga*32 +: 32]);
-    wire [63:0] uu = ($signed({32'd0, dsc}) * $signed({1'b0, f_M})) >>> f_S;
-    wire [63:0] ip = uu >> UF;
-    assign ev[ga] = (ip >= 16) ? 16'd0 : (exprom[uu[UF-1:0]] >> ip[4:0]);
   end endgenerate
   assign sc_a = t;
   assign sc_we = (st == S_A1) && (w + WPC >= HW);
+  wire last_group = (t + 1) * PPC > pos;
 
   // ------------------------------------------------------------------ control
   always @(posedge clk or negedge rst_n) begin
@@ -286,17 +322,17 @@ module llm_engine #(parameter MEMDIR = "./")(
           endcase
         end
         S_EMB: begin
-          xrow[i] <= emb_row;
-          if (i == f_n / 8 - 1) begin pc <= pc + 1; st <= S_FETCH; end else i <= i + 1;
+          for (b = 0; b < R; b = b + 1) if ((i*R + b) * 8 < f_n) xrow[i*R + b] <= emb_row[b];
+          if ((i + 1) * R * 8 >= f_n) begin pc <= pc + 1; st <= S_FETCH; end else i <= i + 1;
         end
         S_N1: begin
           ss <= ss + sq8;
-          if (i == DIM / 8 - 1) st <= S_N2; else i <= i + 1;
+          if ((i + 1) * R * 8 >= DIM) st <= S_N2; else i <= i + 1;
         end
         S_N2: begin r <= rnew; i <= 0; st <= S_N3; end
         S_N3: begin
-          actm[(f_b >> 3) + i] <= norm_row;
-          if (i == f_n / 8 - 1) begin pc <= pc + 1; st <= S_FETCH; end else i <= i + 1;
+          for (b = 0; b < R; b = b + 1) if ((i*R + b) * 8 < f_n) actm[(f_b >> 3) + i*R + b] <= norm_row[b];
+          if ((i + 1) * R * 8 >= f_n) begin pc <= pc + 1; st <= S_FETCH; end else i <= i + 1;
         end
         // matvec: row groups (NB rows at once) x words
         S_MV: begin : mvb
@@ -329,8 +365,8 @@ module llm_engine #(parameter MEMDIR = "./")(
           pc <= pc + 1; st <= S_FETCH;
         end
         S_ROPE: begin
-          actm[(f_a >> 3) + i] <= rope_row;
-          if (i*8 + 8 >= f_n) begin pc <= pc + 1; st <= S_FETCH; end else i <= i + 1;
+          for (b = 0; b < R; b = b + 1) if ((i*R + b) * 8 < f_n) actm[(f_a >> 3) + i*R + b] <= rope_row[b];
+          if ((i + 1) * R * 8 >= f_n) begin pc <= pc + 1; st <= S_FETCH; end else i <= i + 1;
         end
         S_KV: begin
           if (i == KSL - 1) begin pc <= pc + 1; st <= S_FETCH; end else i <= i + 1;
@@ -340,36 +376,49 @@ module llm_engine #(parameter MEMDIR = "./")(
           for (k = 0; k < 8; k = k + 1) qreg[i*8 + k] <= lane(rowa, k);
           if (i == AP*HW - 1) begin
             i <= 0; t <= 0; w <= 0; st <= S_A1;
-            for (a = 0; a < AP; a = a + 1) sacc[a] <= 0;
+            for (a = 0; a < AP*PPC; a = a + 1) sacc[a] <= 0;
           end else i <= i + 1;
         end
-        // pass 1: scores + running max (HW words per position)
-        S_A1: begin
+        // pass 1: scores + running max (HW/WPC cycles per group of PPC positions)
+        S_A1: begin : a1b
+          reg signed [31:0] tmax;
           for (a = 0; a < AP; a = a + 1) begin
-            if (w + WPC >= HW) begin
-              if (scnew[a] > smax[a]) smax[a] <= scnew[a];
-              sacc[a] <= 0;
-            end else sacc[a] <= scnew[a];
+            tmax = smax[a];
+            for (b = 0; b < PPC; b = b + 1) begin
+              if (w + WPC >= HW) begin
+                if ((t * PPC + b) <= pos && scnew[a*PPC + b] > tmax) tmax = scnew[a*PPC + b];
+                sacc[a*PPC + b] <= 0;
+              end else sacc[a*PPC + b] <= scnew[a*PPC + b];
+            end
+            smax[a] <= tmax;
           end
           if (w + WPC >= HW) begin
             w <= 0;
-            if (t == pos) begin
+            if (last_group) begin
               t <= 0; st <= S_A2;
               for (a = 0; a < AP; a = a + 1) esum[a] <= 0;
               for (k = 0; k < AP*HS; k = k + 1) num[k] <= 0;
             end else t <= t + 1;
           end else w <= w + WPC;
         end
-        // pass 2: exp, sum, weighted V
-        S_A2: begin
+        // pass 2: exp, sum, weighted V (PPC positions per cycle)
+        S_A2: begin : a2b
+          reg [31:0] es;
+          reg signed [47:0] nv;
           for (a = 0; a < AP; a = a + 1) begin
-            if (w == 0) esum[a] <= esum[a] + ev[a];
-            for (k = 0; k < 8*WPC; k = k + 1)
-              num[a*HS + w*8 + k] <= num[a*HS + w*8 + k] + $signed({1'b0, ev[a]}) * $signed(vword[a][AB*k +: AB]);
+            es = 0;
+            for (b = 0; b < PPC; b = b + 1) es = es + ev[a*PPC + b];
+            if (w == 0) esum[a] <= esum[a] + es;
+            for (k = 0; k < 8*WPC; k = k + 1) begin
+              nv = num[a*HS + w*8 + k];
+              for (b = 0; b < PPC; b = b + 1)
+                nv = nv + $signed({1'b0, ev[a*PPC + b]}) * $signed(vword[a*PPC + b][AB*k +: AB]);
+              num[a*HS + w*8 + k] <= nv;
+            end
           end
           if (w + WPC >= HW) begin
             w <= 0;
-            if (t == pos) begin
+            if (last_group) begin
               st <= S_DIV; dcnt <= 31;
               for (a = 0; a < AP; a = a + 1) begin dq[a] <= 0; drem[a] <= 0; end
             end else t <= t + 1;
@@ -412,8 +461,8 @@ module llm_engine #(parameter MEMDIR = "./")(
           end else i <= i + 1;
         end
         S_SILU: begin
-          actm[(f_b >> 3) + i] <= silu_row;
-          if (i*8 + 8 >= f_n) begin pc <= pc + 1; st <= S_FETCH; end else i <= i + 1;
+          for (b = 0; b < R; b = b + 1) if ((i*R + b) * 8 < f_n) actm[(f_b >> 3) + i*R + b] <= silu_row[b];
+          if ((i + 1) * R * 8 >= f_n) begin pc <= pc + 1; st <= S_FETCH; end else i <= i + 1;
         end
         S_DONE: begin done <= 1'b1; st <= S_IDLE; end
         default: st <= S_IDLE;
@@ -426,38 +475,45 @@ endmodule
 // Behavioural models. In silicon: wrom/rq/silu/rope = mask ROM, kv/score = SRAM macros.
 module llm_mems #(parameter MEMDIR = "./")(
   input  wire clk,
-  input  wire [@WAW@-1:0] wrom_a, output wire [@NB@*64-1:0] wrom_q,
+  input  wire [@WAW@-1:0] wrom_a, output wire [@NB@*@R@*8*@WBL@-1:0] wrom_q,
+  input  wire [@CAW@-1:0] crom_a, output wire [@NB@*@R@*64-1:0] crom_q,
   input  wire [@RQAW@-1:0] rq_a,  output wire [@NB@*24-1:0] rq_q,
   input  wire [@KVAW@-1:0] kv_a,  input wire kv_we, input wire [@KSLW@-1:0] kv_sl,
   input  wire [8*@AB@-1:0] k_d,   input wire [8*@AB@-1:0] v_d,
-  output wire [@KVD@*@AB@-1:0] k_q, output wire [@KVD@*@AB@-1:0] v_q,
-  input  wire [@POSW@-1:0] sc_a,  input wire sc_we, input wire [@AP@*32-1:0] sc_d, output wire [@AP@*32-1:0] sc_q,
-  input  wire [8*@SLAW@-1:0] silu_a, output wire [8*16-1:0] silu_q,
-  input  wire [@ROAW@-1:0] rope_a, output wire [4*16-1:0] cos_q, output wire [4*16-1:0] sin_q
+  output wire [@PPC@*@KVD@*@AB@-1:0] k_q, output wire [@PPC@*@KVD@*@AB@-1:0] v_q,
+  input  wire [@SCAW@-1:0] sc_a,  input wire sc_we, input wire [@AP@*@PPC@*32-1:0] sc_d, output wire [@AP@*@PPC@*32-1:0] sc_q,
+  input  wire [@R@*8*@SLAW@-1:0] silu_a, output wire [@R@*8*16-1:0] silu_q,
+  input  wire [@R@*@ROAW@-1:0] rope_a, output wire [@R@*4*16-1:0] cos_q, output wire [@R@*4*16-1:0] sin_q
 );
-  reg [@NB@*64-1:0] wrom [0:@N_W@-1];
+  reg [@NB@*@R@*8*@WBL@-1:0] wrom [0:@N_WM@-1];
+  reg [@NB@*@R@*64-1:0] crom [0:@N_C@-1];
   reg [@NB@*24-1:0] rqrom [0:@N_RQ@-1];
   reg [15:0] silurom [0:@N_SILU@-1];
   reg [4*16-1:0] cosrom [0:@SEQ@*@HS@/8-1];
   reg [4*16-1:0] sinrom [0:@SEQ@*@HS@/8-1];
-  reg [@KVD@*@AB@-1:0] kc [0:@NL@*@SEQ@-1];
-  reg [@KVD@*@AB@-1:0] vc [0:@NL@*@SEQ@-1];
-  reg [@AP@*32-1:0] scb [0:@SEQ@-1];
+  reg [@PPC@*@KVD@*@AB@-1:0] kc [0:@NL@*@SEQ@/@PPC@-1];
+  reg [@PPC@*@KVD@*@AB@-1:0] vc [0:@NL@*@SEQ@/@PPC@-1];
+  reg [@AP@*@PPC@*32-1:0] scb [0:@SEQ@/@PPC@-1];
   initial begin
-    $readmemh({MEMDIR, "wrom.hex"}, wrom);
+    if (@N_W@ > 0) $readmemh({MEMDIR, "wrom.hex"}, wrom);
+    $readmemh({MEMDIR, "crom.hex"}, crom);
     $readmemh({MEMDIR, "rq.hex"}, rqrom);
     $readmemh({MEMDIR, "silu.hex"}, silurom);
     $readmemh({MEMDIR, "cos.hex"}, cosrom);
     $readmemh({MEMDIR, "sin.hex"}, sinrom);
   end
   assign wrom_q = wrom[wrom_a];
+  assign crom_q = crom[crom_a];
   assign rq_q = rqrom[rq_a];
   genvar gs;
-  generate for (gs = 0; gs < 8; gs = gs + 1) begin : sp   // 8 read ports (replicated table in silicon)
+  generate for (gs = 0; gs < 8*@R@; gs = gs + 1) begin : sp   // 8R read ports (replicated table in silicon)
     assign silu_q[16*gs +: 16] = silurom[silu_a[@SLAW@*gs +: @SLAW@]];
   end endgenerate
-  assign cos_q = cosrom[rope_a];
-  assign sin_q = sinrom[rope_a];
+  genvar gq;
+  generate for (gq = 0; gq < @R@; gq = gq + 1) begin : rq_ports   // R read ports
+    assign cos_q[64*gq +: 64] = cosrom[rope_a[@ROAW@*gq +: @ROAW@]];
+    assign sin_q[64*gq +: 64] = sinrom[rope_a[@ROAW@*gq +: @ROAW@]];
+  end endgenerate
   assign k_q = kc[kv_a];
   assign v_q = vc[kv_a];
   assign sc_q = scb[sc_a];
@@ -476,11 +532,12 @@ module llm_chip #(parameter MEMDIR = "./")(
   input  wire [@TOKW@-1:0] tok_in, input wire [@POSW@-1:0] pos_in,
   output wire done, output wire [@TOKW@-1:0] tok_out, output wire signed [47:0] best_logit, output wire busy
 );
-  wire [@WAW@-1:0] wrom_a; wire [@NB@*64-1:0] wrom_q; wire [@RQAW@-1:0] rq_a; wire [@NB@*24-1:0] rq_q;
+  wire [@WAW@-1:0] wrom_a; wire [@NB@*@R@*8*@WBL@-1:0] wrom_q; wire [@CAW@-1:0] crom_a; wire [@NB@*@R@*64-1:0] crom_q;
+  wire [@RQAW@-1:0] rq_a; wire [@NB@*24-1:0] rq_q;
   wire [@KVAW@-1:0] kv_a; wire kv_we; wire [@KSLW@-1:0] kv_sl; wire [8*@AB@-1:0] k_d, v_d;
-  wire [@KVD@*@AB@-1:0] k_q, v_q;
-  wire [@POSW@-1:0] sc_a; wire sc_we; wire [@AP@*32-1:0] sc_d, sc_q;
-  wire [8*@SLAW@-1:0] silu_a; wire [8*16-1:0] silu_q; wire [@ROAW@-1:0] rope_a; wire [4*16-1:0] cos_q, sin_q;
+  wire [@PPC@*@KVD@*@AB@-1:0] k_q, v_q;
+  wire [@SCAW@-1:0] sc_a; wire sc_we; wire [@AP@*@PPC@*32-1:0] sc_d, sc_q;
+  wire [@R@*8*@SLAW@-1:0] silu_a; wire [@R@*8*16-1:0] silu_q; wire [@R@*@ROAW@-1:0] rope_a; wire [@R@*4*16-1:0] cos_q, sin_q;
   llm_engine #(.MEMDIR(MEMDIR)) core (.*);
   llm_mems   #(.MEMDIR(MEMDIR)) mems (.*);
 endmodule
@@ -497,9 +554,10 @@ def gen_engine(params) -> str:
     for nm, v in params["lay"].items():
         rep[f"L_{nm.upper()}"] = v
     bl = lambda n: max(1, (int(n) - 1).bit_length())
-    rep.update(WAW=bl(params["N_W"]), RQAW=bl(params["N_RQ"]), KVAW=bl(params["NL"] * params["SEQ"]),
+    rep.update(WAW=bl(max(params["N_W"], 1)), CAW=bl(params["N_C"]), RQAW=bl(params["N_RQ"]),
+               KVAW=bl(params["NL"] * params["SEQ"] // params["PPC"]), SCAW=bl(params["SEQ"] // params["PPC"]),
                SLAW=bl(params["N_SILU"]), ROAW=bl(params["SEQ"] * params["HS"] // 8),
-               KSLW=bl(params["KSL"]), NBW=bl(params["NB"]))
+               KSLW=bl(params["KSL"] * params["PPC"]), NBW=bl(params["NB"]), N_WM=max(params["N_W"], 1))
     rep.update(TOKW=max(1, (params["VOCAB"] - 1).bit_length()), POSW=max(1, (params["SEQ"] - 1).bit_length()),
                DECODE="".join(dec))
     for k, v in OP.items():

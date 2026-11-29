@@ -1,7 +1,7 @@
 """End-to-end: Llama models on the simulated LLM chip must match the golden model bit-exactly,
 for several engine configurations (weight-ROM banks, attention heads in parallel, words per cycle).
 
-usage: python tests/test_llm_chip.py stories260K.bin tok512.bin [steps]
+usage: python tests/test_llm_chip.py stories260K.bin tok512.bin [steps] [int4_model.bin] [ternary_model.bin]
 """
 import os, sys, tempfile
 import numpy as np
@@ -24,32 +24,43 @@ def random_model(path):
     write_llama2c(path, c, P)
 
 
-def check(model, tok, steps, nb, ap, wpc, prompt_text=""):
+def check(model, tok, steps, nb, ap, wpc, prompt_text="", ppc=1, wbits=8, rr=1):
+    from hardwire.llm.intmodel import Params
     with tempfile.TemporaryDirectory() as d:
-        W, T, q, im = build(model, tok, d, nb=nb, ap=ap, wpc=wpc)
+        W, T, q, im = build(model, tok, d, Params(WB=wbits), nb=nb, ap=ap, wpc=wpc, ppc=ppc, rr=rr)
         prompt = T.encode(prompt_text) if prompt_text else [1]
         gold = golden_run(q, prompt, steps)
         chip, _ = simulate(d, im, prompt, steps)
         assert [g for g in gold] == [c[:3] for c in chip], (nb, ap, wpc, gold[:3], chip[:3])
-        assert all(c[3] == cycles_per_token(W.cfg, nb, ap, c[0], wpc=wpc) for c in chip), "cycle model"
-        print(f"banks={nb} heads={ap} wpc={wpc}: {len(chip)} tokens bit-exact, "
+        assert all(c[3] == cycles_per_token(W.cfg, nb, ap, c[0], wpc=wpc, ppc=ppc, rr=rr) for c in chip), "cycle model"
+        print(f"{os.path.basename(model)} {wbits}-bit banks={nb} heads={ap} wpc={wpc} ppc={ppc} rows={rr}: "
+              f"{len(chip)} tokens bit-exact, ROM lanes {im.params['WBL']}-bit, "
               f"{np.mean([c[3] for c in chip]):.0f} cycles/token (cycle model exact)")
         return W, T
 
 
-def main(model, tok, steps=24):
+def main(model, tok, steps=24, int4_model=None, ternary_model=None):
     W, T = check(model, tok, steps, 1, 1, 1)
     assert T.decode(generate(FloatLlama(W), [1], 12)).startswith("Once upon a time, there was")
     check(model, tok, steps, 8, 8, 1, "Zoo")
-    check(model, tok, steps, 64, 8, 1)
+    check(model, tok, steps, 64, 8, 1, ppc=4)
+    check(model, tok, steps, 32, 8, 1, ppc=8, rr=4)
+    check(model, tok, steps, 4, 2, 1, ppc=2, rr=3)
+    if int4_model:
+        check(int4_model, tok, steps, 16, 8, 1, ppc=2, wbits=4, rr=2)
+    if ternary_model:
+        check(ternary_model, tok, steps, 8, 4, 1, ppc=8, wbits=2, rr=8)
     with tempfile.TemporaryDirectory() as d:
         rm = os.path.join(d, "random_hs16.bin")
         random_model(rm)
         long_prompt = "Once upon a time there was a big red ball in the park and a little dog who liked to run"
         check(rm, tok, steps, 4, 2, 2, long_prompt)
+        check(rm, tok, steps, 4, 4, 2, long_prompt, ppc=4)
+        check(rm, tok, steps, 8, 4, 2, long_prompt, ppc=8, rr=8)
         check(rm, tok, steps, 1, 1, 1, long_prompt)
     print("OK")
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else 24)
+    a = sys.argv
+    main(a[1], a[2], int(a[3]) if len(a) > 3 else 24, a[4] if len(a) > 4 else None, a[5] if len(a) > 5 else None)

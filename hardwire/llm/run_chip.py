@@ -61,13 +61,13 @@ endmodule
 """
 
 
-def build(model_bin, tok_bin, out, params=Params(), nb=1, ap=1, wpc=1):
+def build(model_bin, tok_bin, out, params=Params(), nb=1, ap=1, wpc=1, ppc=1, rr=1):
     W = load_llama2c(model_bin)
     T = Tokenizer(tok_bin, W.cfg.vocab_size)
     calib = [[1], T.encode("Tom and"), T.encode("The dog")]
     q = IntLlama(W, calib, params)
     assert np.array_equal(q.EMB, q.WCLS), "engine assumes shared embedding/classifier weights"
-    im = compile_llm(q, nb=nb, ap=ap, wpc=wpc)
+    im = compile_llm(q, nb=nb, ap=ap, wpc=wpc, ppc=ppc, rr=rr)
     os.makedirs(out, exist_ok=True)
     write_images(im, out)
     open(os.path.join(out, "llm_engine.v"), "w").write(gen_engine(im.params))
@@ -104,7 +104,7 @@ def simulate(out, im, prompt, steps, sim="verilator", timeout=6 * 3600):
     t0 = time.time()
     if sim == "verilator" and shutil.which("verilator"):
         cmd = ["verilator", "--binary", "-j", "2", "-O3", "--top-module", "tb", "-Wno-fatal", "-Wno-lint",
-               "-Wno-style", "--x-initial", "fast", "tb_llm.v", "llm_engine.v", "-o", "simv"]
+               "-Wno-style", "--x-initial", "fast", "--unroll-count", "65536", "--unroll-stmts", "1000000", "tb_llm.v", "llm_engine.v", "-o", "simv"]
         r = subprocess.run(cmd, cwd=out, capture_output=True, text=True, timeout=timeout)
         if r.returncode != 0:
             raise RuntimeError("verilator build failed:\n" + r.stderr[-4000:])
@@ -133,8 +133,10 @@ def main(argv=None):
     ap.add_argument("--banks", type=int, default=1, help="weight-ROM banks, each with an 8-lane MAC")
     ap.add_argument("--heads", type=int, default=1, help="attention heads processed in parallel")
     ap.add_argument("--wpc", type=int, default=1, help="attention words (8 values) per head per cycle")
+    ap.add_argument("--ppc", type=int, default=1, help="attention past positions per cycle")
+    ap.add_argument("--rows", type=int, default=1, help="activation rows (8 values) per cycle: lanes = 8 x rows")
     args = ap.parse_args(argv)
-    W, T, q, im = build(args.model, args.tokenizer, args.out, Params(WB=args.wbits), nb=args.banks, ap=args.heads, wpc=args.wpc)
+    W, T, q, im = build(args.model, args.tokenizer, args.out, Params(WB=args.wbits), nb=args.banks, ap=args.heads, wpc=args.wpc, ppc=args.ppc, rr=args.rows)
     prompt = T.encode(args.prompt) if args.prompt else [1]
     print(f"[hardwire-llm] banks={args.banks} heads-in-parallel={args.heads}")
     print(f"[hardwire-llm] {W.n_params()} parameters, program {len(im.prog)} instructions, "

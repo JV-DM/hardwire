@@ -40,7 +40,7 @@ class Images:
     params: Dict
     prog: List[int]
     prog_text: List[str]
-    wrom: List[int]            # NB x 64-bit: bank b holds rows b, b+NB, ... (8 x int8 per bank)
+    wrom: List[int]            # NB x 8 x WBL bits: bank b holds rows b, b+NB, ... (transformer weights)
     rq: List[int]              # NB x {S(7), M(17)} per row group
     nc: List[int]              # norm constants (16-bit two's complement)
     silu: List[int]            # 16-bit two's complement
@@ -49,28 +49,39 @@ class Images:
     cos: List[int]
     sin: List[int]
     stats: Dict = field(default_factory=dict)
+    crom: List[int] = field(default_factory=list)   # NB x 64 bits: int8 embedding / classifier rows
 
 
-def compile_llm(q: IntLlama, nb: int = 1, ap: int = 1, wpc: int = 1) -> Images:
+def compile_llm(q: IntLlama, nb: int = 1, ap: int = 1, wpc: int = 1, ppc: int = 1, rr: int = 1) -> Images:
     """nb: weight-ROM banks (rows computed in parallel); ap: attention heads in parallel;
-    wpc: 8-value words per head per cycle in attention (divides head_size / 8)."""
+    wpc: 8-value words per head per cycle in attention (divides head_size / 8);
+    ppc: past positions per cycle in attention (KV cache banked by position);
+    rr: activation rows (8 values each) per cycle: lanes per bank and vector width = 8 * rr."""
     c, p = q.c, q.p
     assert c.head_size % P_LANES == 0, "head size must be a multiple of 8"
     assert c.n_heads % ap == 0, "heads in parallel must divide the number of heads"
     assert c.kv_dim % P_LANES == 0
     assert (c.head_size // P_LANES) % wpc == 0, "words per cycle must divide head_size / 8"
+    assert c.seq_len % ppc == 0, "positions per cycle must divide the context length"
     AB = p.AB
-    wrom, rq, nc, silu, prog, txt = [], [], [], [], [], []
+    # transformer weights are packed in WBL-bit lanes (ternary: 2, int3/int4: 4, else 8);
+    # embedding / classifier rows stay int8 in their own ROM
+    WBL = 2 if p.WB <= 2 else (4 if p.WB <= 4 else 8)
+    wrom, crom, rq, nc, silu, prog, txt = [], [], [], [], [], [], []
 
     def rq_entry(m, s_):
         return ((int(s_) & 0x7F) << 17) | (int(m) & 0x1FFFF)
 
-    def add_matrix(Wq, M, S):
+    def add_matrix(Wq, M, S, rom=None, lb=None):
+        rom = wrom if rom is None else rom
+        lb = WBL if lb is None else lb
+        lo, hi = -(1 << (lb - 1)), (1 << (lb - 1)) - 1
+        assert Wq.min() >= lo and Wq.max() <= hi, f"weights do not fit {lb}-bit lanes"
         rows, cols = Wq.shape
-        cw = -(-cols // P_LANES)
+        cw = -(-cols // (P_LANES * rr))           # word groups: rr words of 8 per bank per cycle
         groups = -(-rows // nb)
-        base, rqb = len(wrom), len(rq)
-        Wp = np.zeros((groups * nb, cw * P_LANES), np.int64)
+        base, rqb = len(rom), len(rq)
+        Wp = np.zeros((groups * nb, cw * P_LANES * rr), np.int64)
         Wp[:rows, :cols] = Wq
         Mp = np.zeros(groups * nb, np.int64)
         Sp = np.zeros(groups * nb, np.int64)
@@ -80,9 +91,11 @@ def compile_llm(q: IntLlama, nb: int = 1, ap: int = 1, wpc: int = 1) -> Images:
                 word = 0
                 for b in range(nb):
                     r = g * nb + b
-                    for k in range(P_LANES):
-                        word |= (int(Wp[r, w * P_LANES + k]) & 0xFF) << (64 * b + 8 * k)
-                wrom.append(word)
+                    for j in range(rr):
+                        for k in range(P_LANES):
+                            word |= (int(Wp[r, (w * rr + j) * P_LANES + k]) & ((1 << lb) - 1)) \
+                                << (8 * lb * (b * rr + j) + lb * k)
+                rom.append(word)
             rqw = 0
             for b in range(nb):
                 rqw |= rq_entry(Mp[g * nb + b], Sp[g * nb + b]) << (24 * b)
@@ -106,7 +119,7 @@ def compile_llm(q: IntLlama, nb: int = 1, ap: int = 1, wpc: int = 1) -> Images:
     n_act = a
 
     # classifier / embedding (shared int8 rows)
-    wcls_base, wcls_rq, wcls_cw = add_matrix(q.WCLS, q.ML, np.zeros(len(q.ML), np.int64))
+    wcls_base, wcls_rq, wcls_cw = add_matrix(q.WCLS, q.ML, np.zeros(len(q.ML), np.int64), rom=crom, lb=8)
     emb_rq = len(rq)
     V = len(q.ME)
     for g in range(-(-V // nb)):
@@ -158,18 +171,18 @@ def compile_llm(q: IntLlama, nb: int = 1, ap: int = 1, wpc: int = 1) -> Images:
                   EXPF=p.EXPF, RECF=p.RECF, DIM=dim, KVD=kv, HID=hid, NL=c.n_layers, NH=c.n_heads,
                   NKVH=c.n_kv_heads, KVMUL=c.kv_mul, HS=hs, SEQ=c.seq_len, VOCAB=c.vocab_size,
                   DIVM=q.DIVM, DIVS=q.DIVS, EPS=q.EPS, SLSH=q.SLSH, AOFF=q.AOFF, N_ACT=n_act,
-                  N_PROG=len(prog), N_W=len(wrom), N_RQ=len(rq), N_NC=-(-len(nc) // 8) * 8, N_SILU=len(silu),
-                  IW=IW, lay=lay, NB=nb, AP=ap, HW=hs // P_LANES, NPASS=c.n_heads // ap, KSL=kv // P_LANES, WPC=wpc)
+                  N_PROG=len(prog), N_W=len(wrom), N_RQ=len(rq), N_NC=(-(-len(nc) // 8) + rr) * 8, N_SILU=len(silu),
+                  IW=IW, lay=lay, NB=nb, AP=ap, HW=hs // P_LANES, NPASS=c.n_heads // ap, KSL=kv // P_LANES, WPC=wpc, PPC=ppc, WBL=WBL, N_C=len(crom), R=rr)
     rsq = [int(v) for v in q.RSQ]
     exp2 = [int(v) for v in q.EXP2]
     cos = [int(v) & 0xFFFF for v in q.COS.reshape(-1)]
     sin = [int(v) & 0xFFFF for v in q.SIN.reshape(-1)]
-    stats = dict(weight_rom_bits=len(wrom) * 64 * nb, rq_rom_bits=len(rq) * 24 * nb, nc_bits=len(nc) * 16,
+    stats = dict(weight_rom_bits=(len(wrom) * 8 * WBL + len(crom) * 64) * nb * rr, rq_rom_bits=len(rq) * 24 * nb, nc_bits=len(nc) * 16,
                  silu_bits=len(silu) * 16, rsq_bits=len(rsq) * 25, exp_bits=len(exp2) * 16,
                  rope_bits=2 * len(cos) * 16, prog_bits=len(prog) * IW,
                  kv_cache_bits=2 * c.n_layers * c.seq_len * kv * AB, act_bits=n_act * AB,
                  residual_bits=dim * p.XW, score_buf_bits=c.seq_len * 32)
-    return Images(params, prog, txt, wrom, rq, nc, silu, rsq, exp2, cos, sin, stats)
+    return Images(params, prog, txt, wrom, rq, nc, silu, rsq, exp2, cos, sin, stats, crom)
 
 
 def write_images(im: Images, outdir: str):
@@ -181,9 +194,10 @@ def write_images(im: Images, outdir: str):
             f.writelines(f"{v:0{nd}x}\n" for v in vals)
 
     wr("prog.hex", im.prog, IW)
-    wr("wrom.hex", im.wrom, 64 * im.params["NB"])
+    wr("wrom.hex", im.wrom, 8 * im.params["WBL"] * im.params["NB"] * im.params["R"])
+    wr("crom.hex", im.crom, 64 * im.params["NB"] * im.params["R"])
     wr("rq.hex", im.rq, 24 * im.params["NB"])
-    nc = im.nc + [0] * (-len(im.nc) % 8)
+    nc = im.nc + [0] * (im.params["N_NC"] - len(im.nc))
     wr("nc.hex", [sum(nc[i + k] << (16 * k) for k in range(8)) for i in range(0, len(nc), 8)], 128)
     wr("silu.hex", im.silu, 16)
     wr("rsq.hex", im.rsq, 25)

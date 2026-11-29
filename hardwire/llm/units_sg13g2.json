@@ -1,1 +1,6 @@
-{"bank_unit": 138488, "head_unit": 294686}
+{
+ "bank_unit": 138488,
+ "head_unit": 294686,
+ "bank_row": 57527,
+ "vec_slice": 1414772
+}

@@ -219,15 +219,16 @@ python tests/test_cse.py
 
 # Scaling up: banked weight ROM + parallel attention + planner
 
-The LLM engine scales with three knobs (weight-ROM banks, attention heads in
-parallel, words per head per cycle); `hardwire.llm.planner` predicts cycles per
+The LLM engine scales with five knobs (weight-ROM banks, attention heads in
+parallel, words per head per cycle, past positions per cycle, activation rows
+per cycle) and stores low-bit weights packed at 2/4/8 bits; `hardwire.llm.planner` predicts cycles per
 token exactly (it matches RTL simulation cycle for cycle) and area from
 synthesized units, for any Llama-shaped model or preset. Details and
 projections up to a 1B-parameter shape:
 [results/scalable_engine.md](results/scalable_engine.md).
 
 ```bash
-python -m hardwire.llm.run_chip stories260K.bin tok512.bin --banks 64 --heads 8 --steps 200
+python -m hardwire.llm.run_chip stories260K.bin tok512.bin --banks 32 --heads 8 --ppc 8 --rows 4 --steps 200
 python -m hardwire.llm.planner llama-1B --context 2048 --wbits 4 --clock-mhz 1000
 python tests/test_llm_chip.py stories260K.bin tok512.bin
 ```
