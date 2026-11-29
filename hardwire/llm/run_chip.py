@@ -91,7 +91,15 @@ def golden_run(q, prompt, steps):
     return rows
 
 
-def simulate(out, im, prompt, steps, sim="verilator", timeout=6 * 3600):
+def simulate(out, im, prompt, steps, sim="verilator", timeout=6 * 3600, mask_rom=False):
+    """mask_rom=True replaces the behavioural weight ROMs by the generated mask-ROM banks
+    (switch-level array models + their decode/precharge/sampling periphery)."""
+    extra, defs = [], []
+    if mask_rom:
+        from ..rom.emit import emit
+        e = emit(im, os.path.join(out, "rom"), gds=False)
+        extra = [os.path.relpath(f, out) for f in e["files"]]
+        defs = ["-DMASK_ROM"]
     tokw = max(1, (im.params["VOCAB"] - 1).bit_length())
     posw = max(1, (im.params["SEQ"] - 1).bit_length())
     tb = TB.replace("@TOKW@", str(tokw)).replace("@POSW@", str(posw)).replace("@PLEN@", str(len(prompt))) \
@@ -104,13 +112,13 @@ def simulate(out, im, prompt, steps, sim="verilator", timeout=6 * 3600):
     t0 = time.time()
     if sim == "verilator" and shutil.which("verilator"):
         cmd = ["verilator", "--binary", "-j", "2", "-O3", "--top-module", "tb", "-Wno-fatal", "-Wno-lint",
-               "-Wno-style", "--x-initial", "fast", "--unroll-count", "65536", "--unroll-stmts", "1000000", "tb_llm.v", "llm_engine.v", "-o", "simv"]
+               "-Wno-style", "--x-initial", "fast", "--unroll-count", "65536", "--unroll-stmts", "1000000", *defs, "tb_llm.v", "llm_engine.v", *extra, "-o", "simv"]
         r = subprocess.run(cmd, cwd=out, capture_output=True, text=True, timeout=timeout)
         if r.returncode != 0:
             raise RuntimeError("verilator build failed:\n" + r.stderr[-4000:])
         r = subprocess.run(["./obj_dir/simv"], cwd=out, capture_output=True, text=True, timeout=timeout)
     else:
-        r = subprocess.run(["iverilog", "-g2012", "-o", "simv.vvp", "-s", "tb", "tb_llm.v", "llm_engine.v"],
+        r = subprocess.run(["iverilog", "-g2012", *defs, "-o", "simv.vvp", "-s", "tb", "tb_llm.v", "llm_engine.v", *extra],
                            cwd=out, capture_output=True, text=True, timeout=timeout)
         if r.returncode != 0:
             raise RuntimeError("iverilog failed:\n" + r.stderr[-4000:])
@@ -135,6 +143,7 @@ def main(argv=None):
     ap.add_argument("--wpc", type=int, default=1, help="attention words (8 values) per head per cycle")
     ap.add_argument("--ppc", type=int, default=1, help="attention past positions per cycle")
     ap.add_argument("--rows", type=int, default=1, help="activation rows (8 values) per cycle: lanes = 8 x rows")
+    ap.add_argument("--mask-rom", action="store_true", help="simulate with the generated mask-ROM banks")
     args = ap.parse_args(argv)
     W, T, q, im = build(args.model, args.tokenizer, args.out, Params(WB=args.wbits), nb=args.banks, ap=args.heads, wpc=args.wpc, ppc=args.ppc, rr=args.rows)
     prompt = T.encode(args.prompt) if args.prompt else [1]
@@ -142,7 +151,7 @@ def main(argv=None):
     print(f"[hardwire-llm] {W.n_params()} parameters, program {len(im.prog)} instructions, "
           f"weight ROM {im.stats['weight_rom_bits'] / 1e6:.2f} Mbit")
     gold = golden_run(q, prompt, args.steps)
-    chip, dt = simulate(args.out, im, prompt, args.steps, args.sim)
+    chip, dt = simulate(args.out, im, prompt, args.steps, args.sim, mask_rom=args.mask_rom)
     mism = [(g, c) for g, c in zip(gold, chip) if g != c[:3]]
     n = min(len(gold), len(chip))
     gen = [c[1] for c in chip]

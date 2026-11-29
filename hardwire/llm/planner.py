@@ -27,7 +27,9 @@ AREA = dict(
     head_unit=None,          # filled from units.json when available
     bank_row=57527,          # extra per activation row in a bank (synthesized R=4 bank: 0.311 mm^2)
     vec_slice=1.415e6,       # one more 8-lane vector slice (norm, SiLU, RoPE, embedding) per extra row
-    rom_um2_per_bit=1.5,     # mask ROM estimate (no open ROM compiler for SG13G2); range ~1-2
+    rom_um2_per_bit=0.56,    # hardwire.rom: via-programmed 1T array (0.42 um^2/bit at 256-row segments,
+                             # DRC-checked layout) + synthesized decode/mux/output (0.09) + wordline drivers
+                             # (0.06), measured on a 4096 x 64 bank
     sram_um2_per_bit=3.75,   # IHP SRAM macro (RM_IHPSG13_1P_2048x64), measured from its LEF
 )
 _UNITS = os.path.join(os.path.dirname(__file__), "units_sg13g2.json")
@@ -112,7 +114,9 @@ def memory_bits(cfg, wbits=8, ab=12, nb=1):
 def area_um2(cfg, nb, ap, wbits=8, ab=12, wpc=1, ppc=1, rr=1):
     m = memory_bits(cfg, wbits, ab, 1)   # real weights only: idle bank lanes need no ROM cells
     # a head unit's multipliers scale with the words it handles per cycle (upper bound)
-    logic = AREA["core_fixed"] + nb * (AREA["bank_unit"] + (rr - 1) * AREA["bank_row"]) \
+    lane = 2 if wbits <= 2 else 4 if wbits <= 4 else 8
+    bank = AREA.get("bank_rq", 70499) + AREA.get(f"lane{lane}", AREA["bank_unit"] - 70499) * (1 + (rr - 1) * 0.845)
+    logic = AREA["core_fixed"] + nb * bank \
         + (rr - 1) * AREA["vec_slice"] + ap * wpc * ppc * AREA["head_unit"]
     rom = m["weight_rom_bits"] * AREA["rom_um2_per_bit"]
     sram = m["kv_sram_bits"] * AREA["sram_um2_per_bit"]

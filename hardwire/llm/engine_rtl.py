@@ -152,10 +152,25 @@ module llm_engine #(parameter MEMDIR = "./")(
   wire [8*AB-1:0] rowb = rowB[0];
 
   // ---------------- matvec datapath: NB banks x (8 x R) lanes, all reading the same R activation rows
-  assign wrom_a = f_w + i * f_cw + wi;
-  assign crom_a = (st == S_EMB) ? (f_w + (tok / NB) * f_cw + i) : (f_w + i * f_cw + wi);
+  // The weight / classifier / requantization ROMs are synchronous (address registered on the
+  // clock edge, data valid the next cycle, as in a precharged mask ROM). The core therefore
+  // presents the address of the word it will consume in the NEXT cycle: no wait states.
+  reg [15:0] ni;
+  reg [11:0] nwi;
+  always @* begin
+    ni = i; nwi = wi;
+    case (st)
+      S_FETCH: begin ni = 0; nwi = 0; end
+      S_MV:    if (wi == f_cw - 1) begin nwi = 0; ni = i + 1; end else nwi = wi + 1;
+      S_EMB:   ni = i + 1;
+      default: ;
+    endcase
+  end
+  wire emb_next = (st == S_EMB) || (st == S_FETCH && f_op == @OP_EMBED@);
+  assign wrom_a = f_w + ni * f_cw + nwi;
+  assign crom_a = emb_next ? (f_w + (tok / NB) * f_cw + ni) : (f_w + ni * f_cw + nwi);
   wire use_c = (f_mode == @MODE_LOGITS@);
-  assign rq_a = (st == S_EMB) ? (f_rq + tok / NB) : (f_rq + i);
+  assign rq_a = emb_next ? (f_rq + tok / NB) : (f_rq + ni);
   wire signed [63:0] bfin [0:NB-1];
   wire signed [63:0] bprod [0:NB-1];
   wire signed [63:0] bq [0:NB-1];
@@ -472,7 +487,8 @@ module llm_engine #(parameter MEMDIR = "./")(
 endmodule
 
 // ---------------------------------------------------------------------- memories
-// Behavioural models. In silicon: wrom/rq/silu/rope = mask ROM, kv/score = SRAM macros.
+// Behavioural models. In silicon: wrom/crom/rq = synchronous mask ROM macros (hardwire.rom),
+// silu/rope = small logic tables, kv/score = SRAM macros.
 module llm_mems #(parameter MEMDIR = "./")(
   input  wire clk,
   input  wire [@WAW@-1:0] wrom_a, output wire [@NB@*@R@*8*@WBL@-1:0] wrom_q,
@@ -502,9 +518,23 @@ module llm_mems #(parameter MEMDIR = "./")(
     $readmemh({MEMDIR, "cos.hex"}, cosrom);
     $readmemh({MEMDIR, "sin.hex"}, sinrom);
   end
-  assign wrom_q = wrom[wrom_a];
-  assign crom_q = crom[crom_a];
-  assign rq_q = rqrom[rq_a];
+`ifdef MASK_ROM
+  // generated mask-ROM banks (hardwire.rom.emit): same one-cycle synchronous behaviour
+  llm_wrom u_wrom (.clk(clk), .a(wrom_a), .q(wrom_q));
+  llm_crom u_crom (.clk(clk), .a(crom_a), .q(crom_q));
+  llm_rqrom u_rqrom (.clk(clk), .a(rq_a), .q(rq_q));
+`else
+  // synchronous ROM reads (one cycle latency); out-of-range addresses read as zero
+  reg [@NB@*@R@*8*@WBL@-1:0] wq; reg [@NB@*@R@*64-1:0] cq; reg [@NB@*24-1:0] rqq;
+  always @(posedge clk) begin
+    wq  <= (wrom_a < @N_WM@) ? wrom[wrom_a] : 0;
+    cq  <= (crom_a < @N_C@) ? crom[crom_a] : 0;
+    rqq <= (rq_a < @N_RQ@) ? rqrom[rq_a] : 0;
+  end
+  assign wrom_q = wq;
+  assign crom_q = cq;
+  assign rq_q = rqq;
+`endif
   genvar gs;
   generate for (gs = 0; gs < 8*@R@; gs = gs + 1) begin : sp   // 8R read ports (replicated table in silicon)
     assign silu_q[16*gs +: 16] = silurom[silu_a[@SLAW@*gs +: @SLAW@]];

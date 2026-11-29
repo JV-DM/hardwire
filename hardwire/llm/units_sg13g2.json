@@ -2,5 +2,9 @@
  "bank_unit": 138488,
  "head_unit": 294686,
  "bank_row": 57527,
- "vec_slice": 1414772
+ "vec_slice": 1414772,
+ "bank_rq": 70499,
+ "lane8": 67988.74660000001,
+ "lane4": 37710,
+ "lane2": 21029
 }

@@ -232,3 +232,20 @@ python -m hardwire.llm.run_chip stories260K.bin tok512.bin --banks 32 --heads 8 
 python -m hardwire.llm.planner llama-1B --context 2048 --wbits 4 --clock-mhz 1000
 python tests/test_llm_chip.py stories260K.bin tok512.bin
 ```
+
+---
+
+# Mask-ROM generator (IHP SG13G2)
+
+`hardwire.rom` generates the weight memories as via-programmed 1T mask-ROM hard macros
+(0.39 µm² cell, 0.56 µm²/bit with periphery), DRC-clean under IHP's KLayout deck and
+LVS-matched, with read timing from transistor-level simulation of the IHP PSP models.
+The engine's weight ROMs are synchronous with address lookahead (no wait states), and the
+whole LLM simulates bit-exact on the generated banks. Details:
+[results/mask_rom.md](results/mask_rom.md).
+
+```bash
+python -m hardwire.llm.run_chip stories260K.bin tok512.bin --banks 8 --heads 8 --steps 24 --mask-rom
+python tests/test_rom.py
+tools/rom_signoff.sh drc macro.gds TOP report.lyrdb
+```
