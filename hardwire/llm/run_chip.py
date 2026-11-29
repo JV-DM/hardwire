@@ -129,8 +129,9 @@ def main(argv=None):
     ap.add_argument("--prompt", default="")
     ap.add_argument("--steps", type=int, default=64)
     ap.add_argument("--sim", default="verilator", choices=["verilator", "iverilog"])
+    ap.add_argument("--wbits", type=int, default=8, help="transformer weight bits (2 = ternary)")
     args = ap.parse_args(argv)
-    W, T, q, im = build(args.model, args.tokenizer, args.out)
+    W, T, q, im = build(args.model, args.tokenizer, args.out, Params(WB=args.wbits))
     prompt = T.encode(args.prompt) if args.prompt else [1]
     print(f"[hardwire-llm] {W.n_params()} parameters, program {len(im.prog)} instructions, "
           f"weight ROM {im.stats['weight_rom_bits'] / 1e6:.2f} Mbit")

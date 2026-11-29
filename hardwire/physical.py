@@ -58,12 +58,15 @@ def synthesize(rtl: List[str], top: str, outdir: str, clock_ns: float, pdir: str
 read_liberty -lib -ignore_miss_dir -setattr blackbox {P['lib']}
 {chr(10).join(f'read_verilog -sv {os.path.abspath(r)}' for r in rtl)}
 hierarchy -check -top {top}
-synth -flatten -top {top}{' -noabc' if area_only else ''}
+{f'''synth -flatten -top {top} -noabc -run :fine
+techmap -map +/techmap.v -map {os.path.join(os.path.dirname(__file__), "..", "pdk", "ripple_lcu.v")}
+opt -fast -full
+clean''' if area_only else f'synth -flatten -top {top}'}
 opt -purge
 techmap -map {P['latch']}
 dfflibmap -liberty {P['lib']} {du}
 opt
-abc -liberty {P['lib']} {'-script +strash;dch;map,-a;topo' if area_only else f'-D {int(clock_ns * 1000)}'} {du}
+abc -liberty {P['lib']} {'-script +strash;map,-a;topo' if area_only else f'-D {int(clock_ns * 1000)}'} {du}
 opt_clean -purge
 hilomap -singleton -hicell sg13g2_tiehi L_HI -locell sg13g2_tielo L_LO
 setundef -zero
