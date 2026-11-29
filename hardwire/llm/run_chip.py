@@ -61,8 +61,10 @@ endmodule
 """
 
 
-def build(model_bin, tok_bin, out, params=Params(), nb=1, ap=1, wpc=1, ppc=1, rr=1):
+def build(model_bin, tok_bin, out, params=Params(), nb=1, ap=1, wpc=1, ppc=1, rr=1, context=None):
     W = load_llama2c(model_bin)
+    if context:                       # a shorter KV cache: the chip serves at most `context` tokens
+        W.cfg.seq_len = min(context, W.cfg.seq_len)
     T = Tokenizer(tok_bin, W.cfg.vocab_size)
     calib = [[1], T.encode("Tom and"), T.encode("The dog")]
     q = IntLlama(W, calib, params)
@@ -111,7 +113,9 @@ def simulate(out, im, prompt, steps, sim="verilator", timeout=6 * 3600, mask_rom
         os.remove(os.path.join(out, "chip_out.txt"))
     t0 = time.time()
     if sim == "verilator" and shutil.which("verilator"):
-        cmd = ["verilator", "--binary", "-j", "2", "-O3", "--top-module", "tb", "-Wno-fatal", "-Wno-lint",
+        # the switch-level ROM models make large C++: build them serially with light optimisation
+        heavy = ["-j", "1", "--output-split", "4000", "-CFLAGS", "-O1"] if mask_rom else ["-j", "2", "-O3"]
+        cmd = ["verilator", "--binary", *heavy, "--top-module", "tb", "-Wno-fatal", "-Wno-lint",
                "-Wno-style", "--x-initial", "fast", "--unroll-count", "65536", "--unroll-stmts", "1000000", *defs, "tb_llm.v", "llm_engine.v", *extra, "-o", "simv"]
         r = subprocess.run(cmd, cwd=out, capture_output=True, text=True, timeout=timeout)
         if r.returncode != 0:

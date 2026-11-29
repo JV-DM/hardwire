@@ -21,8 +21,8 @@ import numpy as np
 
 from .layout import R
 
-PDK = os.environ.get("IHP_PDK", "/home/claude/ext/ihp/ihp-sg13g2")
-OSDI = os.environ.get("IHP_OSDI", "/home/claude/ext/osdi")
+PDK = os.environ.get("IHP_PDK", "")
+OSDI = os.environ.get("IHP_OSDI", "")
 MODELS = os.path.join(PDK, "libs.tech", "vacask", "models")
 
 # wire parasitics (IHP OpenROAD RC table and GatPoly sheet resistance; conservative)

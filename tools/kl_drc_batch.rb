@@ -9,7 +9,7 @@ module RBA
   class CellView; def self.active; nil; end; end unless const_defined?(:CellView)
   class LayoutView; def self.current; nil; end; end unless const_defined?(:LayoutView)
 end
-src = ENV["KLAYOUT_SRC"] || "/home/claude/ext/klayout-src/src"
+src = File.join(ENV["KLAYOUT_SRC"] || abort("set KLAYOUT_SRC to the KLayout source tree"), "src")
 Dir[File.join(src, "drc/drc/built-in-macros/_drc_*.rb")].sort.each { |f| load f }
 lvs = ENV["DECK"].end_with?(".lvs")
 Dir[File.join(src, "lvs/lvs/built-in-macros/_lvs_*.rb")].sort.each { |f| load f } if lvs

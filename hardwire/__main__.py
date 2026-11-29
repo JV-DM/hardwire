@@ -1,3 +1,3 @@
 import sys
-from .compile import main
+from .cli import main
 sys.exit(main())

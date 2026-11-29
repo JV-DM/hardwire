@@ -1,0 +1,35 @@
+"""hardwire: turn trained neural-network weights into a chip design.
+
+Commands
+  hardwire chip  MODEL.bin TOKENIZER.bin -o DIR   LLM -> verified chip package (RTL, ROM layouts, reports)
+  hardwire plan  MODEL [--node n5]                how many chips, how big, how fast (any size, up to 1T+)
+  hardwire run   MODEL.bin TOKENIZER.bin          generate text on the simulated chip and compare
+  hardwire net   MODEL.onnx|.npz -o DIR           small classifier network -> fully hardwired chip / Tiny Tapeout
+
+Run `hardwire COMMAND --help` for the options of each command.
+"""
+import sys
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__)
+        return 0
+    cmd, rest = argv[0], argv[1:]
+    if cmd == "chip":
+        from .llm.package import main as m
+    elif cmd == "plan":
+        from .llm.multichip import main as m
+    elif cmd == "run":
+        from .llm.run_chip import main as m
+    elif cmd == "net":
+        from .compile import main as m
+    else:                                 # backwards compatible: `hardwire model.onnx ...`
+        from .compile import main as m
+        rest = argv
+    return m(rest)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

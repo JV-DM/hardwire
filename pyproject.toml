@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "hardwire"
 version = "0.1.0"
-description = "Compile neural-network weights into a hardwired silicon chip design (Verilog -> GDSII)"
+description = "Compile neural-network weights, up to whole LLMs, into hardwired chip designs"
 requires-python = ">=3.9"
 dependencies = ["numpy", "onnx"]
 
@@ -14,7 +14,10 @@ layout = ["klayout"]
 test = ["onnxruntime", "pytest"]
 
 [project.scripts]
-hardwire = "hardwire.compile:main"
+hardwire = "hardwire.cli:main"
 
 [tool.setuptools]
-packages = ["hardwire"]
+packages = ["hardwire", "hardwire.llm", "hardwire.rom"]
+
+[tool.setuptools.package-data]
+"hardwire.llm" = ["*.json"]
