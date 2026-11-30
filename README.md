@@ -58,10 +58,11 @@ hardwire plan kimi-k2 --node n3 --wbits 2 --wafer   # the whole 1T model on one 
 ```
 
 Example result for Kimi K2 (1.03T parameters) on 3 nm with ternary weights: **32 chips**
-of up to about 615 mm² each, 19,300 mm² of silicon in total, about 1,100 tokens/s for one
-user and up to 25,000 tokens/s across many users. With `--wafer` the same model fits on
-**one 300 mm wafer** (36 of its 64 fields), at about 1,300 tokens/s for one user and an
-estimated 180–250 W. These figures are estimates; see
+of up to about 630 mm² each, 19,700 mm² of silicon in total, about 2,300 tokens/s for one
+user and up to 63,000 tokens/s across many users. With `--wafer` the same model fits on
+**one 300 mm wafer** (36 of its 64 fields), at about 3,500 tokens/s for one user and an
+estimated 190–400 W. `hardwire system` turns such a plan into per-die designs and emulates
+the whole system bit-exactly ([docs/system.md](docs/system.md)). These figures are estimates; see
 [docs/planning.md](docs/planning.md) for what is measured and what is assumed.
 
 **2. Build a chip package for a small LLM** (minutes)

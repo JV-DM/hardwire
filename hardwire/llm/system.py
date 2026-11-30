@@ -84,7 +84,7 @@ def program_cycles(im, pos: int, sels: Dict[int, List[int]] = None) -> int:
         elif op == OP["KVSTORE"]:
             t += P["KSL"]
         elif op == OP["ATTN"]:
-            t += NPASS * (AP * HW + 2 * (pos // PPC + 1) * -(-HW // WPC) + 32 + AP * HS // 8)
+            t += NPASS * (2 * -(-AP * HW // R) + 2 * (pos // PPC + 1) * -(-HW // WPC) + 32)
         elif op == OP["END"]:
             t += 2
     return t

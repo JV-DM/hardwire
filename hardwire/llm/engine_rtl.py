@@ -168,7 +168,7 @@ module llm_engine #(parameter MEMDIR = "./")(
   always @* begin
     case (st)
       S_MV:    rowa_a = (f_a >> 3) + wi * R;
-      S_AQ:    rowa_a = (f_a >> 3) + hp * (AP * HW) + i;
+      S_AQ:    rowa_a = (f_a >> 3) + hp * (AP * HW) + i * R;
       S_KV:    rowa_a = (f_a >> 3) + i;
       S_ROPE:  rowa_a = (f_a >> 3) + i * R;
       S_SILU:  rowa_a = (f_a >> 3) + i * R;
@@ -455,7 +455,9 @@ module llm_engine #(parameter MEMDIR = "./")(
               if (rr < f_n) begin
                 if (f_op == @OP_ROUTE@) rlog[rr] <= satab(bq[b]);
                 else case (f_mode)
-                  @MODE_ACT@:    actm[(f_b + rr) >> 3][AB*(rr & 7) +: AB] <= satab(bq[b]);
+                  // ACT with e != 0 (and no expert slot): rows in blocks of e, block j written at b + j * c
+                  @MODE_ACT@:    actm[(f_b + ((f_e != 0 && f_l == 0) ? ((rr / f_e) * f_c + rr % f_e) : rr)) >> 3]
+                                     [AB*(((f_e != 0 && f_l == 0) ? (rr % f_e) : rr) & 7) +: AB] <= satab(bq[b]);
                   @MODE_RESADD@: xrow[rr >> 3][XW*(rr & 7) +: XW] <= satxw(xl(xrow[rr >> 3], rr & 7) + bq[b]);
                   @MODE_GRES@:   xrow[rr >> 3][XW*(rr & 7) +: XW] <= satxw(xl(xrow[rr >> 3], rr & 7) +
                                    ((bq[b] * gate + (64'sd1 <<< (GF - 1))) >>> GF));
@@ -578,9 +580,11 @@ module llm_engine #(parameter MEMDIR = "./")(
           if (i == KSL - 1) begin pc <= pc + 1; st <= S_FETCH; end else i <= i + 1;
         end
         // load q of this pass's AP heads into registers
-        S_AQ: begin
-          for (k = 0; k < 8; k = k + 1) qreg[i*8 + k] <= lane(rowa, k);
-          if (i == AP*HW - 1) begin
+        S_AQ: begin       // R activation rows (8R query values) per cycle
+          for (b = 0; b < R; b = b + 1)
+            if (i*R + b < AP*HW)
+              for (k = 0; k < 8; k = k + 1) qreg[(i*R + b)*8 + k] <= lane(rowA[b], k);
+          if ((i + 1) * R >= AP*HW) begin
             i <= 0; t <= 0; w <= 0; st <= S_A1;
             for (a = 0; a < AP*PPC; a = a + 1) sacc[a] <= 0;
           end else i <= i + 1;
@@ -644,20 +648,23 @@ module llm_engine #(parameter MEMDIR = "./")(
           if (dcnt == 0) begin st <= S_A4; i <= 0; end else dcnt <= dcnt - 1;
         end
         // outputs of the pass, 8 elements (one activation row) per cycle
-        S_A4: begin : a4b
+        S_A4: begin : a4b     // R output rows per cycle
           reg signed [63:0] ao;
           reg [31:0] dsel, el;
           reg [8*AB-1:0] orow;
-          for (k = 0; k < 8; k = k + 1) begin
-            el = i * 8 + k;
-            dsel = dq[el / HS];
-            ao = num[el];
-            ao = ao * $signed({1'b0, dsel[16:0]});
-            ao = (ao + (64'sd1 <<< (RECF - 1))) >>> RECF;
-            orow[AB*k +: AB] = satab(ao);
-          end
-          actm[(f_b >> 3) + hp * (AP * HS / 8) + i] <= orow;
-          if (i == AP*HS/8 - 1) begin
+          for (b = 0; b < R; b = b + 1)
+            if (i*R + b < AP*HS/8) begin
+              for (k = 0; k < 8; k = k + 1) begin
+                el = (i*R + b) * 8 + k;
+                dsel = dq[el / HS];
+                ao = num[el];
+                ao = ao * $signed({1'b0, dsel[16:0]});
+                ao = (ao + (64'sd1 <<< (RECF - 1))) >>> RECF;
+                orow[AB*k +: AB] = satab(ao);
+              end
+              actm[(f_b >> 3) + hp * (AP * HS / 8) + i*R + b] <= orow;
+            end
+          if ((i + 1) * R >= AP*HS/8) begin
             i <= 0;
             if (hp == NPASS - 1) begin pc <= pc + 1; st <= S_FETCH; end
             else begin

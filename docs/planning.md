@@ -43,9 +43,9 @@ hardwire plan kimi-k2 --node n3 --wbits 2 --context 4096 --users 16
 | | |
 |---|---|
 | Dies | 34 |
-| Total silicon | 20,378 mm² (largest die 614 mm²) |
-| Speed, one user | 1,096 tokens/s |
-| Total with 16 users | about 17,500 tokens/s (ceiling about 25,000 when every die is busy) |
+| Total silicon | 20,733 mm² (largest die 628 mm²) |
+| Speed, one user | 2,282 tokens/s |
+| Total with 16 users | about 36,500 tokens/s (ceiling about 64,700 when every die is busy) |
 
 The same model with int4 weights on 5 nm needs 77 dies; Llama-3.1-8B on 7 nm needs 2.
 
@@ -64,8 +64,8 @@ wafer-scale processors this way with TSMC. Links become nearly free: about 2 ns 
 | result for Kimi K2, ternary, 3 nm | |
 |---|---|
 | Regions | 36 of the 64 fields that fit on a 300 mm wafer |
-| Speed | about 1,300 tokens/s for one user (1,100 as 32 separate chips on boards) |
-| Power (estimate) | about 180 W for one user, about 250 W with every region busy |
+| Speed | about 3,500 tokens/s for one user (2,300 as 32 separate chips on boards) |
+| Power (estimate) | about 190 W for one user, about 400 W with every region busy |
 | Expected defects | about 22 per wafer, almost all repaired |
 | Estimated good wafers | about 78% |
 

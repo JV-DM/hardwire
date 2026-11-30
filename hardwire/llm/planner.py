@@ -71,7 +71,7 @@ def cycles_per_token(cfg, nb: int, ap: int, pos: int, overhead: int = 0, wpc: in
     vec = lambda n: -(-n // (8 * rr))                      # cycles for an n-value vector op
     mv = lambda rows, cols: (-(-rows // nb)) * vec(cols) + 1
     norm = 2 * vec(d) + 1
-    attn = NPASS * (ap * HW + 2 * (pos // ppc + 1) * (HW // wpc) + 32 + ap * hs // 8)
+    attn = NPASS * (2 * -(-ap * HW // rr) + 2 * (pos // ppc + 1) * (HW // wpc) + 32)
     hidp = -(-hid // 8) * 8
     layer = (norm + 1) + (mv(d, d) + 1) + (mv(kv, d) + 1) * 2 + (vec(d) + 1) + (vec(kv) + 1) + (kv // 8 + 1) \
         + (attn + 1) + (mv(d, d) + 1) + (norm + 1) + (mv(hid, d) + 1) * 2 + (vec(hidp) + 1) + (mv(d, hidp) + 1)
@@ -94,7 +94,7 @@ def breakdown(cfg, nb, ap, pos, wpc=1, ppc=1, rr=1):
     vec = lambda n: -(-n // (8 * rr))
     mv = lambda rows, cols: (-(-rows // nb)) * vec(cols) + 2
     matrix = L * (2 * mv(d, d) + 2 * mv(kv, d) + 2 * mv(hid, d) + mv(d, hidp)) + mv(V, d)
-    attention = L * (NPASS * (ap * HW + 2 * (pos // ppc + 1) * (HW // wpc) + 32 + ap * hs // 8) + 1)
+    attention = L * (NPASS * (2 * -(-ap * HW // rr) + 2 * (pos // ppc + 1) * (HW // wpc) + 32) + 1)
     total = cycles_per_token(cfg, nb, ap, pos, wpc=wpc, ppc=ppc, rr=rr)
     return dict(matrix=matrix, attention=attention, vector=total - matrix - attention, total=total)
 

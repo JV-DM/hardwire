@@ -214,8 +214,11 @@ def compile_llm(q: IntLlama, nb: int = 1, ap: int = 1, wpc: int = 1, ppc: int = 
             act_norm(f"L{l} NORM q latent", L["nq"], lay["cq"], c.q_lora)
             src = lay["cq"]
         mv(f"L{l} MATVEC wq_nope", L["wqn"], src, lay["qn"])
-        for h in range(H):
-            mv(f"L{l} MATVEC wq_rope h{h}", L["wqpe"][h], src, lay["q"] + h * HSK + C)
+        # all heads' rotary query parts in one matrix; head h's rows land at q + h * HSK + C
+        cat = {k_: np.concatenate([m[k_] for m in L["wqpe"]]) for k_ in ("W", "M", "S")}
+        wb, rb, cw = add_matrix(cat["W"], cat["M"], cat["S"])
+        emit(f"L{l} MATVEC wq_rope (all heads, strided)", op=OP["MATVEC"], a=src, b=lay["q"] + C, w=wb, rq=rb,
+             n=H * rd, cw=cw, mode=MODE["ACT"], e=rd, c=HSK)
         for h in range(H):
             mv(f"L{l} MATVEC w_uk^T h{h}", L["wuk"][h], lay["qn"] + h * nd, lay["q"] + h * HSK)
         mv(f"L{l} MATVEC wkv_a", L["wkva"], lay["xb"], lay["k"])

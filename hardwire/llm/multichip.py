@@ -219,7 +219,7 @@ def _attn_ops(s: Shape, l: int):
         if s.q_lora:
             ops += [("mv", s.q_lora, d), ("norm", s.q_lora, 0)]
             w += s.q_lora * d
-        ops += [("mv", H * nd, src)] + [("mv", rd, src)] * H + [("mv", C, nd)] * H
+        ops += [("mv", H * nd, src), ("mv", H * rd, src)] + [("mv", C, nd)] * H
         ops += [("mv", C + rd, d), ("norm", C, 0)] + [("vec", rd, 0)] * (H + 1)
         ops += [("kv", C + rd, 0), ("attn", H, C + rd, C + rd)] + [("mv", vd, C)] * H + [("mv", d, H * vd)]
         kva = C + rd
@@ -295,7 +295,7 @@ def _cyc_parts(ops, nb, rr, pos):
     return t
 
 
-def _attn_cycles(ops, ap, wpc, ppc, pos):
+def _attn_cycles(ops, ap, wpc, ppc, pos, rr=1):
     """attention cycles: same terms as planner.cycles_per_token (q load, scores, values, output)."""
     t = 0
     for o in ops:
@@ -305,7 +305,8 @@ def _attn_cycles(ops, ap, wpc, ppc, pos):
         apx = math.gcd(ap, H)
         npass = H // apx
         qw, vw = -(-qk // 8), -(-v // 8)
-        t += npass * (apx * qw + (pos // ppc + 1) * (-(-qw // wpc) + -(-vw // wpc)) + 32 + apx * vw) + 1
+        t += npass * (-(-apx * qw // rr) + (pos // ppc + 1) * (-(-qw // wpc) + -(-vw // wpc)) + 32
+                      + -(-apx * vw // rr)) + 1
     return t
 
 
@@ -333,7 +334,7 @@ def op_work(ops, pos, lane_bits, kv_bits, head=False):
 def die_cycles(ops, cfg, pos):
     """cycles for one token at position pos on a die running `ops` with engine config `cfg`."""
     return _cyc_parts(ops, cfg["banks"], cfg["rows"], pos) + \
-        _attn_cycles(ops, cfg["heads"], cfg["wpc"], cfg["ppc"], pos) + 3
+        _attn_cycles(ops, cfg["heads"], cfg["wpc"], cfg["ppc"], pos, cfg["rows"]) + 3
 
 
 def die_logic_um2_130(nb, rr, ap, wpc, ppc, wbits):
@@ -374,9 +375,9 @@ def _best_config(ops, logic_budget_um2_130, wbits, seq_len, heads, objective="ba
     aps = [a for a in (1, 2, 4, 8, 16, 32, 64, 128) if a <= max(1, heads)] if has_attn else [1]
     wpcs = [w for w in (1, 2, 4, 8, 16, 32, 72) if w <= max(1, qk // 8)] if has_attn else [1]
     ppcs = (1, 2, 4, 8, 16, 32) if has_attn else (1,)
-    attn = sorted({(ap, w, p): _attn_cycles(ops, ap, w, p, pos) for ap in aps for w in wpcs for p in ppcs}.items(),
-                  key=lambda kv: kv[0][0] * kv[0][1] * kv[0][2])
     for rr in (1, 2, 4, 8):
+        attn = sorted({(ap, w, p): _attn_cycles(ops, ap, w, p, pos, rr) for ap in aps for w in wpcs for p in ppcs}.items(),
+                      key=lambda kv: kv[0][0] * kv[0][1] * kv[0][2])
         nb = 1
         while nb <= 1 << 17:
             mv = _cyc_parts(ops, nb, rr, pos) + 3

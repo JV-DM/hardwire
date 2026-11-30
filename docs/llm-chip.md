@@ -117,7 +117,7 @@ keys and values:
 | step | instruction | notes |
 |---|---|---|
 | query latent | `MATVEC` W_qa, then `NORM` of that activation vector | the norm reads an activation instead of the residual (mode `ASRC`, 1/n and ε in the instruction) |
-| per-head queries | `MATVEC` W_q,nope; per head `MATVEC` W_q,rope,h and W_uk,hᵀ | W_uk,hᵀ turns head h's query into the latent's coordinates, so it can be scored against the cache directly |
+| per-head queries | `MATVEC` W_q,nope; one `MATVEC` W_q,rope for all heads with a strided output (head h's rows land next to its latent query); per head `MATVEC` W_uk,hᵀ | W_uk,hᵀ turns head h's query into the latent's coordinates, so it can be scored against the cache directly |
 | key latent | `MATVEC` W_dkv, `NORM` of the first kv_lora values in place, `ROPE` on the last rope_dim | the cache entry is [c_kv, k_pe] |
 | attention | `KVSTORE`, `ATTN` with one key head shared by all heads | values are read from the key cache (no value cache); scores = q_c·c_kv + q_pe·k_pe |
 | output | per head `MATVEC` W_uv,h on the c_kv part of its output, then `MATVEC` W_o adding to the residual | |
@@ -127,8 +127,10 @@ chosen so that s(q_c)·s(c_kv) = s(q_pe)·s(k_pe)). `tests/test_mla_chip.py` run
 with and without query compression, with mixture-of-experts layers, ternary weights and the
 mask ROM: every token and logit matches the integer model and the cycle model is exact.
 
-Per-head matrices with few rows (W_uv,h has v_dim rows) keep only that many banks busy, so on
-dies with many banks MLA layers run below the engine's peak; the planner counts this exactly.
+Per-head matrices with few rows (W_uv,h has v_dim rows) keep only that many banks busy; on dies
+with many banks this costs a little speed, and the planner counts it exactly. The attention unit
+loads queries and writes outputs 8 × rows values per cycle, which matters for MLA's wide heads
+(576 values each).
 
 Hugging Face DeepSeek-V3 and Kimi K2 checkpoints convert directly (see [models.md](models.md)).
 
