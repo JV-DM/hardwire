@@ -95,6 +95,10 @@ class Shape:
     n_shared: int = 0
     expert_dim: int = 0
     first_dense: int = 0               # leading layers with a dense FFN
+    router: str = "softmax"            # "sigmoid": DeepSeek-V3 / Kimi K2 scores + bias
+    norm_topk: bool = True
+    n_group: int = 1                   # group-limited routing (DeepSeek-V3: 8 groups, best 4 compete)
+    topk_group: int = 1
     # multi-head latent attention (DeepSeek-V3 / Kimi K2)
     q_lora: int = 0
     kv_lora: int = 0
@@ -127,9 +131,10 @@ PRESETS: Dict[str, Shape] = {
                           n_experts=8, top_k=2, expert_dim=14336),
     "deepseek-v3": Shape("deepseek-v3", 7168, 61, 128, 128, 18432, 129280, 4096, tied=False,
                          n_experts=256, top_k=8, n_shared=1, expert_dim=2048, first_dense=3,
+                         router="sigmoid", n_group=8, topk_group=4,
                          q_lora=1536, kv_lora=512, rope_dim=64, nope_dim=128, v_dim=128),
     "kimi-k2": Shape("kimi-k2", 7168, 61, 64, 64, 18432, 163840, 4096, tied=False,
-                     n_experts=384, top_k=8, n_shared=1, expert_dim=2048, first_dense=1,
+                     n_experts=384, top_k=8, n_shared=1, expert_dim=2048, first_dense=1, router="sigmoid",
                      q_lora=1536, kv_lora=512, rope_dim=64, nope_dim=128, v_dim=128),
 }
 PRESETS["llama-1B"] = Shape("llama-1B", 2048, 16, 32, 8, 8192, 128256, 2048)   # planner.PRESETS shape
@@ -152,6 +157,10 @@ def from_hf_config(path_or_dict, seq_len=None) -> Shape:
         s.n_shared = g("n_shared_experts") or (1 if g("shared_expert_intermediate_size") else 0)
         s.expert_dim = g("moe_intermediate_size") or g("intermediate_size")
         s.first_dense = g("first_k_dense_replace") or 0
+        if g("scoring_func") == "sigmoid" or g("topk_method") == "noaux_tc" or g("model_type") in ("deepseek_v3", "kimi_k2"):
+            s.router = "sigmoid"
+            s.norm_topk = bool(g("norm_topk_prob", True))
+            s.n_group, s.topk_group = g("n_group") or 1, g("topk_group") or 1
     if g("kv_lora_rank"):
         s.q_lora, s.kv_lora = g("q_lora_rank") or 0, g("kv_lora_rank")
         s.rope_dim, s.nope_dim, s.v_dim = g("qk_rope_head_dim"), g("qk_nope_head_dim"), g("v_head_dim")
@@ -165,8 +174,10 @@ def from_llama2c(path, seq_len=None) -> Shape:
     W = load_model(path)
     c = W.cfg
     return Shape(os.path.basename(path), c.dim, c.n_layers, c.n_heads, c.n_kv_heads, c.hidden_dim, c.vocab_size,
-                 seq_len or c.seq_len, tied=bool(np.array_equal(W.wcls, W.tok_emb)), n_experts=c.n_experts, top_k=c.top_k, n_shared=c.n_shared,
-                 expert_dim=c.hidden_dim if c.n_experts else 0, q_lora=c.q_lora, kv_lora=c.kv_lora,
+                 seq_len or c.seq_len, tied=bool(np.array_equal(W.wcls, W.tok_emb)), n_experts=c.n_experts,
+                 top_k=c.top_k, n_shared=c.n_shared, expert_dim=c.expert_hidden if c.n_experts else 0,
+                 first_dense=c.first_dense, router=c.router, norm_topk=c.norm_topk, n_group=c.n_group,
+                 topk_group=c.topk_group, q_lora=c.q_lora, kv_lora=c.kv_lora,
                  rope_dim=c.rope_dim, nope_dim=c.nope_dim, v_dim=c.v_dim)
 
 
@@ -234,7 +245,9 @@ def blocks(s: Shape) -> List[Block]:
         if s.is_moe(l):
             ops, w1 = _ffn_ops(s.expert_dim, d)
             # as the engine runs it: shared experts, ROUTE (router matvec + top-k + gates), top-k experts
-            moe_ops = [("norm", d, 0)] + ops * s.n_shared + [("route", s.n_experts, d, s.top_k)] + ops * s.top_k
+            route = ("route", s.n_experts, d, s.top_k, s.n_group, s.topk_group, int(s.router == "sigmoid"),
+                     int(s.norm_topk))
+            moe_ops = [("norm", d, 0)] + ops * s.n_shared + [route] + ops * s.top_k
             out.append(Block(f"L{l}.moe", l, s.n_experts * d + (s.n_experts + s.n_shared) * w1, moe_ops))
         else:
             ops, w1 = _ffn_ops(s.hidden_dim, d)
@@ -274,8 +287,11 @@ def _cyc_parts(ops, nb, rr, pos):
             t += vec(a) + 1
         elif k == "kv":
             t += a // 8 + 1
-        elif k == "route":        # router matvec, top-k (k scans of E logits, 8R per cycle), k gates, 32-cycle divide
-            t += (-(-a // nb)) * vec(b) + 2 + o[3] * vec(a) + o[3] + 32
+        elif k == "route":        # router matvec, [group scores], top-k (k scans of E logits, 8R per cycle), k gates, divide
+            ng, tkg, sig, norm = (tuple(o[4:8]) + (1, 1, 0, 1)[len(o) - 4:]) if len(o) > 4 else (1, 1, 0, 1)
+            t += (-(-a // nb)) * vec(b) + 2 + o[3] * vec(a) + o[3] + (32 if (norm or not sig) else 0)
+            if ng > 1:
+                t += ng * vec(a // ng) + tkg
     return t
 
 

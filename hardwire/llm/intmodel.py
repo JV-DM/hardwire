@@ -121,18 +121,34 @@ class IntLlama:
                                     ("wk", S[f"L{l}.xb"], S[f"L{l}.k"], "act"),
                                     ("wv", S[f"L{l}.xb"], S[f"L{l}.v"], "act"),
                                     ("wo", S[f"L{l}.v"], 2.0 ** -P.FX, "res"))
-            for name, s_in, s_out, kind in att + (() if c.moe else tuple(ffn)):
+            for name, s_in, s_out, kind in att:
                 L[name] = qmat(getattr(W, name)[l], s_in, s_out, kind)
-            if c.moe:
+            L["moe"] = c.is_moe(l)
+            fw = lambda ws: dict(zip(("w1", "w2", "w3"), ws))
+            if not L["moe"]:
+                d_ = fw(W.dense_ffn(l))
+                for nm, si, so, k in ffn:
+                    L[nm] = qmat(d_[nm], si, so, k)
+            else:
                 # experts share the layer's h1 / h3 / hb scales (calibrated over all experts),
-                # so one SiLU table and one gating rule serve them all
-                L["experts"] = [{nm: qmat(getattr(W, nm)[l][e], si, so, k) for nm, si, so, k in ffn}
+                # so one SiLU table and one gating rule serve them all. The routed scaling factor
+                # is folded into the routed experts' w2 output scale.
+                rffn = [(nm, si, so / c.route_scale if nm == "w2" else so, k) for nm, si, so, k in ffn]
+                L["experts"] = [{nm: qmat(fw(W.expert(l, e))[nm], si, so, k) for nm, si, so, k in rffn}
                                 for e in range(c.n_experts)]
-                L["shared"] = [{nm: qmat(getattr(W, "ws" + nm[1])[l][e], si, so, k) for nm, si, so, k in ffn}
+                L["shared"] = [{nm: qmat(fw(W.shared_expert(l, e))[nm], si, so, k) for nm, si, so, k in ffn}
                                for e in range(c.n_shared)]
-                L["wr"] = qmat(W.wr[l], S[f"L{l}.xb2"], S[f"L{l}.rl"], "act")
-                # gate softmax in the log2 domain, like attention: u = d * s_rl * log2(e) * 2^UF
-                L["MG"], L["SG"] = _mq(S[f"L{l}.rl"] * np.log2(np.e) * (1 << P.UF), P.MBITS)
+                L["wr"] = qmat(W.router_w(l), S[f"L{l}.xb2"], S[f"L{l}.rl"], "act")
+                if c.router == "softmax":
+                    # gate softmax in the log2 domain, like attention: u = d * s_rl * log2(e) * 2^UF
+                    L["MG"], L["SG"] = _mq(S[f"L{l}.rl"] * np.log2(np.e) * (1 << P.UF), P.MBITS)
+                else:
+                    # sigmoid of every possible logit (Q15) and the selection bias (Q15)
+                    xs = np.arange(-(1 << (P.AB - 1)), 1 << (P.AB - 1)) * S[f"L{l}.rl"]
+                    L["SIG"] = np.minimum(np.round((1 << 15) / (1 + np.exp(-xs))), 32767).astype(I64)
+                    L["RB"] = np.round(W.router_bias(l).astype(np.float64) * (1 << 15)).astype(I64)
+                    assert np.abs(L["RB"]).max() < (1 << 23), "router bias too large"
+                    L["MG"] = L["SG"] = 0
             L["n1"] = self._norm_consts(W.rms_att[l], S[f"L{l}.xb"])
             L["n2"] = self._norm_consts(W.rms_ffn[l], S[f"L{l}.xb2"])
             if not c.mla:
@@ -289,7 +305,7 @@ class IntLlama:
             if c.mla:
                 x = self.sat(x + self.mla(l, L, xb, pos), P.XW)
                 xb2, _ = self.rmsnorm(x, L["n2"])
-                if c.moe:
+                if L["moe"]:
                     x = self.moe(L, x, xb2, trace, l)
                 else:
                     x = self.sat(x + self.ffn(L, L, xb2)[3], P.XW)
@@ -319,7 +335,7 @@ class IntLlama:
             o = self.matvec(L["wo"], att)[1]
             x = self.sat(x + o, P.XW)
             xb2, r2 = self.rmsnorm(x, L["n2"])
-            if c.moe:
+            if L["moe"]:
                 x = self.moe(L, x, xb2, trace, l)
                 h1 = h3 = hb = o2 = np.zeros(1, I64)
                 continue
@@ -394,6 +410,8 @@ class IntLlama:
         """router logits -> top-k experts (ties: lowest index) -> gates (Q GF, sum ~ 2^GF)"""
         P = self.p
         rl = self.sat(self.matvec(L["wr"], xb2)[1], P.AB)
+        if self.c.router == "sigmoid":
+            return self.route_sigmoid(L, rl)
         sel = []
         for _ in range(self.c.top_k):
             best = None
@@ -408,6 +426,41 @@ class IntLlama:
             ex.append(int(self.EXP2[fp]) >> ip if ip < 32 else 0)
         rec = (1 << P.RECF) // sum(ex)
         g = [(e_ * rec + (1 << (P.RECF - P.GF - 1))) >> (P.RECF - P.GF) for e_ in ex]
+        return rl, sel, g
+
+    def route_sigmoid(self, L, rl):
+        """DeepSeek-V3 / Kimi K2 routing with integers: s = SIG[rl] (Q15), choice = s + bias (Q15);
+        groups: keep the topk_group groups with the largest sum of their two best choices; top-k
+        choices (ties: lowest index); gates = s / sum(s) (Q GF) or s itself without normalization"""
+        P, c = self.p, self.c
+        sg = L["SIG"][rl + (1 << (P.AB - 1))]
+        ch = sg + L["RB"]
+        E = len(rl)
+        allowed = np.ones(E, bool)
+        if c.n_group > 1:
+            gsz = E // c.n_group
+            gsc = []
+            for gi in range(c.n_group):
+                v = sorted(int(t) for t in ch[gi * gsz:(gi + 1) * gsz])
+                gsc.append(v[-1] + v[-2])
+            keep = []
+            for _ in range(c.topk_group):
+                best = None
+                for gi in range(c.n_group):
+                    if gi not in keep and (best is None or gsc[gi] > gsc[best]):
+                        best = gi
+                keep.append(best)
+            allowed = np.repeat(np.isin(np.arange(c.n_group), keep), gsz)
+        sel = []
+        for _ in range(c.top_k):
+            best = None
+            for e in range(E):
+                if allowed[e] and e not in sel and (best is None or ch[e] > ch[best]):
+                    best = e
+            sel.append(best)
+        w = [int(sg[e]) for e in sel]
+        rec = (1 << P.RECF) // max(sum(w), 1) if c.norm_topk else 1 << (P.RECF - 15)
+        g = [(w_ * rec + (1 << (P.RECF - P.GF - 1))) >> (P.RECF - P.GF) for w_ in w]
         return rl, sel, g
 
     def moe(self, L, x, xb2, trace=None, l=0):

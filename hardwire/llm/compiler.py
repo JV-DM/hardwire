@@ -54,6 +54,7 @@ class Images:
     sin: List[int]
     stats: Dict = field(default_factory=dict)
     crom: List[int] = field(default_factory=list)   # NB x 64 bits: int8 embedding / classifier rows
+    rbias: List[int] = field(default_factory=list)  # router selection bias, Q15 (sigmoid routers)
 
 
 def compile_llm(q: IntLlama, nb: int = 1, ap: int = 1, wpc: int = 1, ppc: int = 1, rr: int = 1) -> Images:
@@ -78,7 +79,7 @@ def compile_llm(q: IntLlama, nb: int = 1, ap: int = 1, wpc: int = 1, ppc: int = 
     # transformer weights are packed in WBL-bit lanes (ternary: 2, int3/int4: 4, else 8);
     # embedding / classifier rows stay int8 in their own ROM
     WBL = 2 if p.WB <= 2 else (4 if p.WB <= 4 else 8)
-    wrom, crom, rq, nc, silu, prog, txt = [], [], [], [], [], [], []
+    wrom, crom, rq, nc, silu, prog, txt, rbias = [], [], [], [], [], [], [], []
 
     def rq_entry(m, s_):
         return ((int(s_) & 0x7F) << 17) | (int(m) & 0x1FFFF)
@@ -119,7 +120,9 @@ def compile_llm(q: IntLlama, nb: int = 1, ap: int = 1, wpc: int = 1, ppc: int = 
         return b
 
     # activation scratch layout (element addresses)
-    dim, kv, hid = c.dim, KVD, c.hidden_dim
+    dim, kv = c.dim, KVD
+    hid = max(c.hidden_dim if not all(c.is_moe(l) for l in range(c.n_layers)) else 0,
+              c.expert_hidden if c.moe else 0)        # widest FFN of any layer (scratch size)
     hidp = -(-hid // P_LANES) * P_LANES
     lay = {}
     a = 0
@@ -217,18 +220,20 @@ def compile_llm(q: IntLlama, nb: int = 1, ap: int = 1, wpc: int = 1, ppc: int = 
                  mode=MODE["RESADD"])
         emit(f"L{l} NORM ffn", op=OP["NORM"], b=lay["xb2"], c=n2, n=dim, S=L["n2"]["SC"])
 
+        lh = c.expert_hidden if L["moe"] else c.hidden_dim       # this layer's FFN width
+
         def ffn(tag, E, slot=0, gated=False, bases=None):
             for nm, dst in (("w1", "h1"), ("w3", "h3")):
                 wb, rb, cw, grp = bases[nm] if bases else (*mats_e[nm], 0)
-                emit(f"L{l} MATVEC {nm}{tag}", op=OP["MATVEC"], a=lay["xb2"], b=lay[dst], w=wb, rq=rb, n=hid, cw=cw,
+                emit(f"L{l} MATVEC {nm}{tag}", op=OP["MATVEC"], a=lay["xb2"], b=lay[dst], w=wb, rq=rb, n=lh, cw=cw,
                      mode=MODE["ACT"], l=slot, c=grp)
-            emit(f"L{l} SILU*{tag}", op=OP["SILU"], a=lay["h1"], c=lay["h3"], b=lay["hb"], n=hid, lut=sb,
+            emit(f"L{l} SILU*{tag}", op=OP["SILU"], a=lay["h1"], c=lay["h3"], b=lay["hb"], n=lh, lut=sb,
                  M=L["MH"], S=L["SH"])
             wb, rb, cw, grp = bases["w2"] if bases else (*mats_e["w2"], 0)
             emit(f"L{l} MATVEC w2{tag} +=", op=OP["MATVEC"], a=lay["hb"], w=wb, rq=rb, n=dim, cw=cw,
                  mode=MODE["GRES" if gated else "RESADD"], l=slot, c=grp)
 
-        if not c.moe:
+        if not L["moe"]:
             mats_e = mats
             ffn("", L)
             continue
@@ -236,8 +241,15 @@ def compile_llm(q: IntLlama, nb: int = 1, ap: int = 1, wpc: int = 1, ppc: int = 
             mats_e = {k: add_matrix(E[k]["W"], E[k]["M"], E[k]["S"]) for k in ("w1", "w3", "w2")}
             ffn(f" shared{si}", E)
         rw, rrq, rcw = add_matrix(L["wr"]["W"], L["wr"]["M"], L["wr"]["S"])
-        emit(f"L{l} ROUTE top-{c.top_k} of {c.n_experts}", op=OP["ROUTE"], a=lay["xb2"], w=rw, rq=rrq,
-             n=c.n_experts, cw=rcw, M=L["MG"], S=L["SG"])
+        if c.router == "sigmoid":       # sigmoid table in the SiLU ROM, selection bias in the bias ROM
+            sgb, rbb = len(silu), len(rbias)
+            silu.extend(int(v) & 0xFFFF for v in L["SIG"])
+            rbias.extend(int(v) & 0xFFFFFF for v in L["RB"])
+            emit(f"L{l} ROUTE sigmoid top-{c.top_k} of {c.n_experts}", op=OP["ROUTE"], a=lay["xb2"], w=rw, rq=rrq,
+                 n=c.n_experts, cw=rcw, lut=sgb, c=rbb)
+        else:
+            emit(f"L{l} ROUTE top-{c.top_k} of {c.n_experts}", op=OP["ROUTE"], a=lay["xb2"], w=rw, rq=rrq,
+                 n=c.n_experts, cw=rcw, M=L["MG"], S=L["SG"])
         # all experts of one matrix back to back: expert e starts at base + e * groups * cw
         bases = {}
         for nm in ("w1", "w3", "w2"):
@@ -264,7 +276,11 @@ def compile_llm(q: IntLlama, nb: int = 1, ap: int = 1, wpc: int = 1, ppc: int = 
                   DIVM=q.DIVM, DIVS=q.DIVS, EPS=q.EPS, SLSH=q.SLSH, AOFF=q.AOFF, N_ACT=n_act,
                   N_PROG=len(prog), N_W=len(wrom), N_RQ=len(rq), N_NC=(-(-len(nc) // 8) + rr) * 8, N_SILU=len(silu),
                   IW=IW, lay=lay, NB=nb, AP=ap, HW=hs // P_LANES, NPASS=c.n_heads // ap, KSL=kv // P_LANES, WPC=wpc, PPC=ppc, WBL=WBL, N_C=len(crom), R=rr,
-                  NE=max(c.n_experts, 1), TOPK=max(c.top_k, 1), GF=p.GF, RHS=q.RHS, VFK=int(mla))
+                  NE=max(c.n_experts, 1), TOPK=max(c.top_k, 1), GF=p.GF, RHS=q.RHS, VFK=int(mla),
+                  RSIG=int(c.router == "sigmoid"), RNORM=int(c.norm_topk), NGRP=max(c.n_group, 1),
+                  TKG=max(c.topk_group, 1), N_RB=max(len(rbias), 1))
+    if c.moe:
+        assert c.n_experts % max(c.n_group, 1) == 0, "experts must split evenly into groups"
     rsq = [int(v) for v in q.RSQ]
     exp2 = [int(v) for v in q.EXP2]
     cos = [int(v) & 0xFFFF for v in q.COS.reshape(-1)]
@@ -274,7 +290,7 @@ def compile_llm(q: IntLlama, nb: int = 1, ap: int = 1, wpc: int = 1, ppc: int = 
                  rope_bits=2 * len(cos) * 16, prog_bits=len(prog) * IW,
                  kv_cache_bits=(1 if mla else 2) * c.n_layers * c.seq_len * kv * AB, act_bits=n_act * AB,
                  residual_bits=dim * p.XW, score_buf_bits=c.seq_len * 32)
-    return Images(params, prog, txt, wrom, rq, nc, silu, rsq, exp2, cos, sin, stats, crom)
+    return Images(params, prog, txt, wrom, rq, nc, silu, rsq, exp2, cos, sin, stats, crom, rbias)
 
 
 def write_images(im: Images, outdir: str):
@@ -292,6 +308,7 @@ def write_images(im: Images, outdir: str):
     nc = im.nc + [0] * (im.params["N_NC"] - len(im.nc))
     wr("nc.hex", [sum(nc[i + k] << (16 * k) for k in range(8)) for i in range(0, len(nc), 8)], 128)
     wr("silu.hex", im.silu, 16)
+    wr("rb.hex", im.rbias or [0], 24)
     wr("rsq.hex", im.rsq, 25)
     wr("exp2.hex", im.exp2, 16)
     wr("cos.hex", [sum(im.cos[i + k] << (16 * k) for k in range(4)) for i in range(0, len(im.cos), 4)], 64)

@@ -8,6 +8,7 @@ Models: random MLA models with and without query compression, with mixture-of-ex
 (a small Kimi-K2-like layer: MLA + shared expert + routed experts) and with ternary weights.
 """
 import os
+import shutil
 import sys
 import tempfile
 
@@ -33,6 +34,7 @@ def check(model, tok, steps, nb, ap, rr=1, ppc=1, wpc=1, wbits=8, mask_rom=False
     cfg = dict(banks=nb, rows=rr, heads=ap, wpc=wpc, ppc=ppc)
     pred = [M.die_cycles(ops, cfg, c[0]) for c in chip]
     exact = all(p == c[3] for p, c in zip(pred, chip))
+    shutil.rmtree(out, ignore_errors=True)
     c = W.cfg
     print(f"{label}: MLA q_lora={c.q_lora} kv_lora={c.kv_lora} rope={c.rope_dim} heads={c.n_heads}"
           f"{f', {c.n_experts} experts top-{c.top_k}' if c.moe else ''}, {wbits}-bit, banks={nb} heads={ap} "
@@ -42,7 +44,7 @@ def check(model, tok, steps, nb, ap, rr=1, ppc=1, wpc=1, wbits=8, mask_rom=False
     return mism == 0 and exact
 
 
-def float_vs_int(model, steps=24):
+def float_vs_int(model, steps=24, need=0.8):
     """teacher-forced on the float model's own greedy text: how often both pick the same next token"""
     from hardwire.llm.intmodel import IntLlama
     W = load_model(model)
@@ -52,7 +54,7 @@ def float_vs_int(model, steps=24):
     agree = sum(int(np.argmax(f.forward(t, p)) == np.argmax(q.step(t, p))) for p, t in enumerate(toks[:-1]))
     n = len(toks) - 1
     print(f"float vs integer model: same next token at {agree} of {n} positions")
-    return agree >= 0.8 * n
+    return agree >= need * n
 
 
 def main(tok, steps=12):
@@ -67,6 +69,24 @@ def main(tok, steps=12):
           check(m3, tok, steps, 4, 4, rr=2, label="random MLA+MoE"),
           check(m1, tok, steps, 4, 2, wbits=2, label="random ternary"),
           check(m1, tok, 6, 4, 2, mask_rom=True, label="random")]
+    # Kimi K2 / DeepSeek-V3 layer structure: a leading dense layer, then expert layers with a wider
+    # dense FFN than the experts, sigmoid routing with selection bias and a routed scaling factor;
+    # DeepSeek-V3 adds group-limited routing; one model without gate normalization
+    kimi = random_mla(os.path.join(d, "kimi.npz"), layers=3, E=8, k=2, shared=1, hid=64, moe_hid=32, first_dense=1,
+                      router="sigmoid", route_scale=2.5, bias=0.05, seed=5)
+    dsv3 = random_mla(os.path.join(d, "dsv3.npz"), layers=3, E=16, k=3, shared=1, hid=64, moe_hid=16, first_dense=1,
+                      router="sigmoid", route_scale=2.5, bias=0.05, n_group=4, topk_group=2, seed=6)
+    nn = random_mla(os.path.join(d, "nonorm.npz"), layers=2, E=6, k=2, hid=32, router="sigmoid", norm_topk=False,
+                    bias=0.1, seed=7)
+    # random routers sit close to ties, so float and integer pick different experts more often than trained ones
+    ok += [float_vs_int(kimi, need=0.6), float_vs_int(dsv3, need=0.6),
+           check(kimi, tok, steps, 4, 2, label="Kimi-K2-like"), check(kimi, tok, steps, 8, 4, rr=2, label="Kimi-K2-like"),
+           check(dsv3, tok, steps, 4, 2, label="DeepSeek-V3-like (groups)"),
+           check(dsv3, tok, steps, 8, 4, rr=2, ppc=2, label="DeepSeek-V3-like (groups)"),
+           check(nn, tok, steps, 2, 1, label="sigmoid, no gate normalization"),
+           check(kimi, tok, steps, 4, 2, wbits=2, label="Kimi-K2-like ternary"),
+           check(kimi, tok, 6, 4, 2, mask_rom=True, label="Kimi-K2-like")]
+    shutil.rmtree(d, ignore_errors=True)
     print("OK" if all(ok) else "FAIL")
     return 0 if all(ok) else 1
 

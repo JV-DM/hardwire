@@ -34,6 +34,15 @@ class LlamaConfig:
     nope_dim: int = 0          # non-rotary part of each query / key head
     v_dim: int = 0             # value head size
     attn_scale: float = 0.0    # softmax scale (0: 1/sqrt(nope_dim + rope_dim))
+    # mixture-of-experts variants (DeepSeek-V3 / Kimi K2)
+    first_dense: int = 0       # leading layers with a dense FFN (hidden_dim); the rest use experts
+    moe_hidden: int = 0        # expert / shared-expert hidden size (0: hidden_dim)
+    router: str = "softmax"    # "softmax": softmax over the top-k logits (Mixtral);
+    #                            "sigmoid": sigmoid scores + selection bias (DeepSeek-V3, Kimi K2)
+    norm_topk: bool = True     # sigmoid router: divide the k gates by their sum
+    n_group: int = 1           # sigmoid router: expert groups; only the topk_group best groups compete
+    topk_group: int = 1
+    route_scale: float = 1.0   # routed experts' output multiplier (routed_scaling_factor)
 
     @property
     def moe(self):
@@ -42,6 +51,13 @@ class LlamaConfig:
     @property
     def mla(self):
         return self.kv_lora > 0
+
+    def is_moe(self, l):
+        return self.n_experts > 0 and l >= self.first_dense
+
+    @property
+    def expert_hidden(self):
+        return self.moe_hidden or self.hidden_dim
 
     @property
     def mla_scale(self):
@@ -65,11 +81,33 @@ class LlamaWeights:
         self.cfg = cfg
         self.__dict__.update(d)
 
+    # FFN weights of layer l. Mixture-of-experts arrays are indexed by l - first_dense; the dense
+    # FFNs of the first_dense leading layers of such a model are dw1/dw2/dw3.
+    def dense_ffn(self, l):
+        if self.cfg.n_experts:
+            return self.dw1[l], self.dw2[l], self.dw3[l]
+        return self.w1[l], self.w2[l], self.w3[l]
+
+    def expert(self, l, e):
+        m = l - self.cfg.first_dense
+        return self.w1[m, e], self.w2[m, e], self.w3[m, e]
+
+    def shared_expert(self, l, s):
+        m = l - self.cfg.first_dense
+        return self.ws1[m, s], self.ws2[m, s], self.ws3[m, s]
+
+    def router_w(self, l):
+        return self.wr[l - self.cfg.first_dense]
+
+    def router_bias(self, l):
+        rb = getattr(self, "rbias", None)
+        return rb[l - self.cfg.first_dense] if rb is not None else np.zeros(self.cfg.n_experts, F32)
+
     def n_params(self):
         c = self.cfg
-        ffn = 3 * c.dim * c.hidden_dim
-        if c.moe:
-            ffn = (c.n_experts + c.n_shared) * ffn + c.n_experts * c.dim
+        dense = 3 * c.dim * c.hidden_dim
+        moe = (c.n_experts + c.n_shared) * 3 * c.dim * c.expert_hidden + c.n_experts * c.dim
+        ffn_total = sum(moe if c.is_moe(l) else dense for l in range(c.n_layers))
         if c.mla:
             H = c.n_heads
             att = ((c.q_lora * c.dim + c.q_lora + H * (c.nope_dim + c.rope_dim) * c.q_lora) if c.q_lora
@@ -78,7 +116,10 @@ class LlamaWeights:
                 + c.dim * H * c.v_dim
         else:
             att = 2 * c.dim * c.dim + 2 * c.dim * c.kv_dim
-        return c.vocab_size * c.dim + c.n_layers * (2 * c.dim + att + ffn) + c.dim
+        n = c.vocab_size * c.dim + c.n_layers * (2 * c.dim + att) + ffn_total + c.dim
+        if not np.array_equal(getattr(self, "wcls", self.tok_emb), self.tok_emb):
+            n += c.vocab_size * c.dim
+        return int(round(n))
 
 
 def load_llama2c(path: str) -> LlamaWeights:
@@ -131,13 +172,19 @@ def rope_freq(W, j):
 # The FFN of a token is  sum_j g_j * expert_{e_j}(x) + sum_s shared_s(x),  where e_1..e_k are the
 # k largest router logits (ties: lowest index) and g = softmax over those k logits (Mixtral).
 
+ROUTERS = ("softmax", "sigmoid")
+
+
 def save_model(path: str, W: LlamaWeights):
     c = W.cfg
     meta = np.array([c.dim, c.hidden_dim, c.n_layers, c.n_heads, c.n_kv_heads, c.vocab_size, c.seq_len,
                      c.n_experts, c.top_k, c.n_shared, int(c.rope_theta),
-                     c.q_lora, c.kv_lora, c.rope_dim, c.nope_dim, c.v_dim], np.int64)
+                     c.q_lora, c.kv_lora, c.rope_dim, c.nope_dim, c.v_dim,
+                     c.first_dense, c.moe_hidden, ROUTERS.index(c.router), int(c.norm_topk), c.n_group,
+                     c.topk_group], np.int64)
     arrs = {k: v for k, v in W.__dict__.items() if isinstance(v, np.ndarray)}
-    np.savez(path, __cfg__=meta, __cfgf__=np.array([c.rope_theta, c.attn_scale], np.float64), **arrs)
+    np.savez(path, __cfg__=meta, __cfgf__=np.array([c.rope_theta, c.attn_scale, c.route_scale], np.float64),
+             **arrs)
 
 
 def load_model(path: str) -> LlamaWeights:
@@ -150,8 +197,14 @@ def load_model(path: str) -> LlamaWeights:
                       rope_theta=float(m[10]) if len(m) > 10 else 10000.0)
     if len(m) > 15:
         cfg.q_lora, cfg.kv_lora, cfg.rope_dim, cfg.nope_dim, cfg.v_dim = m[11:16]
+    if len(m) > 21:
+        cfg.first_dense, cfg.moe_hidden = m[16], m[17]
+        cfg.router, cfg.norm_topk, cfg.n_group, cfg.topk_group = ROUTERS[m[18]], bool(m[19]), m[20], m[21]
     if "__cfgf__" in z.files:
-        cfg.rope_theta, cfg.attn_scale = (float(v) for v in z["__cfgf__"][:2])
+        f = [float(v) for v in z["__cfgf__"]]
+        cfg.rope_theta, cfg.attn_scale = f[:2]
+        if len(f) > 2:
+            cfg.route_scale = f[2]
     return LlamaWeights(cfg, {k: z[k].astype(F32) for k in z.files if not k.startswith("__cfg")})
 
 
@@ -169,6 +222,31 @@ def upcycle(W: LlamaWeights, n_experts=8, top_k=2, noise=0.02, seed=0) -> LlamaW
     cfg = LlamaConfig(c.dim, c.hidden_dim, c.n_layers, c.n_heads, c.n_kv_heads, c.vocab_size, c.seq_len,
                       n_experts=n_experts, top_k=top_k, rope_theta=c.rope_theta)
     return LlamaWeights(cfg, d)
+
+
+def route_select(c: LlamaConfig, rl, bias):
+    """experts chosen for router logits rl and their gates (float), as Hugging Face computes them.
+    softmax (Mixtral): top-k logits, softmax over them. sigmoid (DeepSeek-V3, Kimi K2): s = sigmoid(rl),
+    choice = s + bias; with groups, only the topk_group groups with the largest sum of their two best
+    choices compete; top-k by choice; gates s[sel] (/ their sum if norm_topk) * route_scale."""
+    if c.router == "softmax":
+        sel = topk_stable(rl, c.top_k)
+        g = np.exp(rl[sel] - rl[sel].max())
+        return sel, (g / g.sum()).astype(F32)
+    s = 1.0 / (1.0 + np.exp(-rl.astype(np.float64)))
+    ch = s + bias
+    if c.n_group > 1:
+        gs = ch.reshape(c.n_group, -1)
+        gsc = np.sort(gs, axis=1)[:, -2:].sum(1)
+        keep = topk_stable(gsc, c.topk_group)
+        mask = np.zeros(c.n_group, bool)
+        mask[keep] = True
+        ch = np.where(np.repeat(mask, len(rl) // c.n_group), ch, -np.inf)
+    sel = topk_stable(ch, c.top_k)
+    g = s[sel]
+    if c.norm_topk:
+        g = g / (g.sum() + 1e-20)
+    return sel, (g * c.route_scale).astype(F32)
 
 
 def topk_stable(v, k):
@@ -287,12 +365,12 @@ class FloatLlama:
             if c.mla:
                 x = x + self._mla(l, xb, pos, tr)
                 xb = rmsnorm(x, W.rms_ffn[l])
-                if c.moe:
+                if c.is_moe(l):
                     x = self._moe(l, x, xb, tr)
                 else:
                     if tr is not None:
                         tr.setdefault(f"L{l}.xb2", []).append(xb.copy())
-                    x = x + self._ffn(l, xb, W.w1[l], W.w2[l], W.w3[l], tr)
+                    x = x + self._ffn(l, xb, *W.dense_ffn(l), tr)
                 continue
             q = W.wq[l] @ xb
             k = W.wk[l] @ xb
@@ -325,11 +403,12 @@ class FloatLlama:
                 tr.setdefault(f"L{l}.att", []).append(att_out.copy())
             x = x + W.wo[l] @ att_out
             xb = rmsnorm(x, W.rms_ffn[l])
-            if c.moe:
+            if c.is_moe(l):
                 x = self._moe(l, x, xb, tr)
                 continue
-            h1 = W.w1[l] @ xb
-            h3 = W.w3[l] @ xb
+            w1, w2, w3 = W.dense_ffn(l)
+            h1 = w1 @ xb
+            h3 = w3 @ xb
             hb = (h1 * (F32(1.0) / (F32(1.0) + np.exp(-h1)))) * h3
             if tr is not None:
                 tr.setdefault(f"L{l}.x_mid", []).append(x.copy())
@@ -337,7 +416,7 @@ class FloatLlama:
                 tr.setdefault(f"L{l}.h1", []).append(h1.copy())
                 tr.setdefault(f"L{l}.h3", []).append(h3.copy())
                 tr.setdefault(f"L{l}.hb", []).append(hb.copy())
-            x = x + W.w2[l] @ hb
+            x = x + w2 @ hb
             if tr is not None:
                 tr.setdefault(f"L{l}.x_out", []).append(x.copy())
         x = rmsnorm(x, W.rms_final)
@@ -408,15 +487,13 @@ class FloatLlama:
         if tr is not None:
             tr.setdefault(f"L{l}.xb2", []).append(xb.copy())
         for s_ in range(c.n_shared):
-            x = x + self._ffn(l, xb, W.ws1[l, s_], W.ws2[l, s_], W.ws3[l, s_], tr)
-        rl = W.wr[l] @ xb
+            x = x + self._ffn(l, xb, *W.shared_expert(l, s_), tr)
+        rl = W.router_w(l) @ xb
         if tr is not None:
             tr.setdefault(f"L{l}.rl", []).append(rl.copy())
-        sel = topk_stable(rl, c.top_k)
-        g = np.exp(rl[sel] - rl[sel].max())
-        g = g / g.sum()
+        sel, g = route_select(c, rl, W.router_bias(l))
         for j, e in enumerate(sel):
-            x = x + F32(g[j]) * self._ffn(l, xb, W.w1[l, e], W.w2[l, e], W.w3[l, e], tr)
+            x = x + F32(g[j]) * self._ffn(l, xb, *W.expert(l, e), tr)
         if tr is not None:
             tr.setdefault(f"L{l}.x_out", []).append(x.copy())
         return x.astype(F32)

@@ -42,11 +42,10 @@ F32 = np.float32
 
 MLA_ARCHS = ("DeepseekV3ForCausalLM", "DeepseekV2ForCausalLM")
 SUPPORTED = ("LlamaForCausalLM", "MistralForCausalLM", "MixtralForCausalLM") + MLA_ARCHS
-# DeepSeek-V3 and Kimi K2 (architecture DeepseekV3ForCausalLM) are accepted when every layer is dense;
-# their routed-expert layers are refused, see check_config
-MLA_MOE_REASON = ("its routed-expert layers use sigmoid scores with a selection bias, group-limited top-k and "
-                  "a routed scaling factor, after leading dense layers; the engine's router computes a softmax "
-                  "over the top-k logits in every layer (the latent attention itself is supported)")
+# DeepSeek-V3 and Kimi K2 (architecture DeepseekV3ForCausalLM): latent attention, leading dense layers,
+# routed experts with sigmoid scores + selection bias, group-limited top-k, routed scaling factor
+MLA_MOE_REASON = ("the engine's softmax router equals a softmax over all experts only when the k gates are "
+                  "renormalized (norm_topk_prob) and the top-k is not group-limited")
 REFUSED = {
     "Qwen2ForCausalLM": "biases on the q/k/v projections, which the engine has no adders for",
     "Qwen2MoeForCausalLM": "q/k/v biases and a sigmoid-gated shared expert",
@@ -58,7 +57,21 @@ REFUSED = {
 
 
 # ------------------------------------------------------------------ safetensors
-_DT = {"F32": (np.float32, 4), "F16": (np.float16, 2), "BF16": (np.uint16, 2), "F64": (np.float64, 8)}
+_DT = {"F32": (np.float32, 4), "F16": (np.float16, 2), "BF16": (np.uint16, 2), "F64": (np.float64, 8),
+       "F8_E4M3": (np.uint8, 1)}
+
+
+def _e4m3_table():
+    """float8 e4m3fn -> float32 (no infinities; 0x7f / 0xff are NaN)"""
+    t = np.zeros(256, np.float32)
+    for b in range(256):
+        sgn, ex, man = b >> 7, (b >> 3) & 15, b & 7
+        v = (man / 8.0) * 2.0 ** -6 if ex == 0 else (1 + man / 8.0) * 2.0 ** (ex - 7)
+        t[b] = np.nan if (b & 0x7F) == 0x7F else (-v if sgn else v)
+    return t
+
+
+E4M3 = _e4m3_table()
 
 
 class SafeTensors:
@@ -101,6 +114,17 @@ class SafeTensors:
         raw = np.frombuffer(mm[base + a:base + b], dtype=_DT[dt][0]).reshape(v["shape"])
         if dt == "BF16":                                   # bfloat16 = top 16 bits of a float32
             return (raw.astype(np.uint32) << 16).view(np.float32)
+        if dt == "F8_E4M3":
+            # DeepSeek-V3 / Kimi K2 release format: fp8 weights with one float scale per 128 x 128
+            # block, stored as `<name>_scale_inv` (the multiplier that restores the weight)
+            w = E4M3[raw]
+            sk = k + "_scale_inv"
+            if sk in self.where:
+                sc = self.get(sk)
+                r, c = w.shape
+                br, bc = -(-r // sc.shape[0]), -(-c // sc.shape[1])
+                w = w * np.repeat(np.repeat(sc, br, 0)[:r], bc, 1)[:, :c]
+            return w.astype(F32)
         return raw.astype(F32)
 
 
@@ -144,7 +168,15 @@ def check_config(cfg: dict, context: int):
     if arch in MLA_ARCHS:
         n_routed = cfg.get("n_routed_experts") or 0
         if n_routed and int(cfg.get("first_k_dense_replace", 0)) < cfg["num_hidden_layers"]:
-            raise SystemExit(f"{arch} with routed experts is not supported yet: {MLA_MOE_REASON}")
+            if arch == "DeepseekV3ForCausalLM":
+                if cfg.get("scoring_func", "sigmoid") != "sigmoid":
+                    raise SystemExit(f"scoring_func {cfg.get('scoring_func')} is not supported (sigmoid)")
+                if n_routed % (cfg.get("n_group") or 1):
+                    raise SystemExit("n_routed_experts must be a multiple of n_group")
+            else:      # DeepSeek-V2: softmax over all experts, top-k; equal to ours only when renormalized
+                if cfg.get("topk_method", "greedy") != "greedy" or not cfg.get("norm_topk_prob", False):
+                    raise SystemExit(f"{arch} routing (topk_method {cfg.get('topk_method')}, norm_topk_prob "
+                                     f"{cfg.get('norm_topk_prob')}) is not supported: {MLA_MOE_REASON}")
         for nm in ("kv_lora_rank", "qk_rope_head_dim", "qk_nope_head_dim", "v_head_dim"):
             if cfg[nm] % 8:
                 raise SystemExit(f"{nm} = {cfg[nm]} is not a multiple of 8")
@@ -155,8 +187,9 @@ def check_config(cfg: dict, context: int):
     if hd % 8 and arch not in MLA_ARCHS:
         raise SystemExit(f"head_dim {hd} is not a multiple of 8")
     theta, sc = _rope(cfg)
-    if sc and sc.get("rope_type", sc.get("type")) not in ("llama3", "default", None):
-        raise SystemExit(f"rope scaling '{sc.get('rope_type', sc.get('type'))}' is not supported (llama3 only)")
+    kind = sc.get("rope_type", sc.get("type")) if sc else None
+    if kind not in ("llama3", "default", None) and not (kind == "yarn" and arch in MLA_ARCHS):
+        raise SystemExit(f"rope scaling '{kind}' is not supported (llama3; yarn for latent attention)")
     sw = cfg.get("sliding_window")
     if sw and sw < context:
         raise SystemExit(f"sliding window {sw} < context {context}: use --context {sw} or less")
@@ -181,6 +214,8 @@ def convert(model_dir: str, context: int = 2048, log=print) -> LlamaWeights:
     hid, V = cfg["intermediate_size"], cfg["vocab_size"]
     E = cfg.get("num_local_experts", 0) if arch == "MixtralForCausalLM" else 0
     K = cfg.get("num_experts_per_tok", 0) if E else 0
+    ds_moe = arch in MLA_ARCHS and (cfg.get("n_routed_experts") or 0) and \
+        int(cfg.get("first_k_dense_replace", 0)) < L
     eps = cfg.get("rms_norm_eps", 1e-5)
     if abs(eps - 1e-5) > 1e-12:
         log(f"note: the model uses rms_norm_eps={eps}; hardwire's float reference uses 1e-5 "
@@ -191,8 +226,15 @@ def convert(model_dir: str, context: int = 2048, log=print) -> LlamaWeights:
     keys = dict(rms_att="input_layernorm.weight", rms_ffn="post_attention_layernorm.weight")
     for nm, k in keys.items():
         d[nm] = np.stack([st.get(p.format(l) + k) for l in range(L)])
-    mla = _mla_weights(cfg, st, d, L, H) if arch in MLA_ARCHS else _gqa_weights(st, d, L, H, KV, hd)
-    if E:
+    mla = _mla_weights(cfg, st, d, L, H, sc, theta) if arch in MLA_ARCHS else _gqa_weights(st, d, L, H, KV, hd)
+    moe_kw = {}
+    if ds_moe:
+        moe_kw = _deepseek_moe(cfg, st, d, L, arch)
+        E, K = moe_kw.pop("E"), moe_kw.pop("K")
+    elif arch in MLA_ARCHS:
+        for nm, k in (("w1", "gate_proj"), ("w2", "down_proj"), ("w3", "up_proj")):
+            d[nm] = np.stack([st.get(p.format(l) + f"mlp.{k}.weight") for l in range(L)])
+    if E and not ds_moe:
         def expert(l, e, nm):
             old = p.format(l) + f"block_sparse_moe.experts.{e}.{nm}.weight"
             if old in st:
@@ -209,16 +251,17 @@ def convert(model_dir: str, context: int = 2048, log=print) -> LlamaWeights:
         gate = lambda l: (st.get(p.format(l) + "block_sparse_moe.gate.weight")
                           if p.format(l) + "block_sparse_moe.gate.weight" in st else st.get(p.format(l) + "mlp.gate.weight"))
         d["wr"] = np.stack([gate(l) for l in range(L)])
-    else:
+    elif arch not in MLA_ARCHS:
         for nm, k in (("w1", "gate_proj"), ("w2", "down_proj"), ("w3", "up_proj")):
             d[nm] = np.stack([st.get(p.format(l) + f"mlp.{k}.weight") for l in range(L)])
     tied = bool(cfg.get("tie_word_embeddings", False)) or "lm_head.weight" not in st
     d["wcls"] = tok_emb if tied else st.get("lm_head.weight")
     if sc and sc.get("rope_type", sc.get("type")) == "llama3":
         d["rope_freqs"] = llama3_inv_freq(theta, hd, sc)
-    if mla and sc:                       # DeepSeek uses yarn; only unscaled rope is handled here
-        raise SystemExit(f"rope scaling '{sc.get('rope_type', sc.get('type'))}' is not supported for latent attention")
-    c = LlamaConfig(dim, hid, L, H, KV, V, seq, n_experts=E, top_k=K, rope_theta=theta, **mla)
+    if mla.get("rope_freqs") is not None:
+        d["rope_freqs"] = mla.pop("rope_freqs")
+    mla.pop("rope_freqs", None)
+    c = LlamaConfig(dim, hid, L, H, KV, V, seq, n_experts=E, top_k=K, rope_theta=theta, **mla, **moe_kw)
     W = LlamaWeights(c, {k: np.ascontiguousarray(v, dtype=F32) for k, v in d.items()})
     if not tied and not np.array_equal(W.wcls, W.tok_emb):
         log("note: embedding and classifier are separate tables (tie_word_embeddings = false). "
@@ -242,7 +285,71 @@ def _rope_rows(w, groups, nd, rd):
     return w.reshape(groups * (nd + rd), -1)
 
 
-def _mla_weights(cfg, st, d, L, H):
+def yarn_inv_freq(theta, dim, sc, max_pos):
+    """YaRN rotary frequencies and cos/sin factor (as transformers' _compute_yarn_parameters)"""
+    factor = sc.get("factor") or max_pos / sc["original_max_position_embeddings"]
+    gm = lambda s_, m=1.0: 1.0 if s_ <= 1 else 0.1 * m * math.log(s_) + 1.0
+    af = sc.get("attention_factor")
+    if af is None:
+        ms, msa = sc.get("mscale"), sc.get("mscale_all_dim")
+        af = gm(factor, ms) / gm(factor, msa) if (ms and msa) else gm(factor)
+    bf, bs = sc.get("beta_fast") or 32, sc.get("beta_slow") or 1
+    old = sc["original_max_position_embeddings"]
+    cd = lambda rot: (dim * math.log(old / (rot * 2 * math.pi))) / (2 * math.log(theta))
+    lo, hi = cd(bf), cd(bs)
+    if sc.get("truncate", True):
+        lo, hi = math.floor(lo), math.ceil(hi)
+    lo, hi = max(lo, 0), min(hi, dim - 1)
+    if lo == hi:
+        hi += 0.001
+    pos = theta ** (np.arange(0, dim, 2, dtype=np.float32) / dim)
+    ramp = np.clip((np.arange(dim // 2, dtype=np.float32) - lo) / (hi - lo), 0, 1)
+    ext = 1 - ramp
+    inv = (1.0 / (factor * pos)) * (1 - ext) + (1.0 / pos) * ext
+    return inv.astype(F32), float(af), float(factor)
+
+
+def _deepseek_moe(cfg, st, d, L, arch):
+    """DeepSeek-V2/V3 / Kimi K2 expert layers -> hardwire's format (dense FFNs of the first layers in
+    dw1/dw2/dw3; experts, router, bias and shared experts of the others indexed from first_dense)"""
+    p = "model.layers.{}.mlp."
+    fd, E, K = int(cfg.get("first_k_dense_replace", 0)), cfg["n_routed_experts"], cfg["num_experts_per_tok"]
+    S, mh = cfg.get("n_shared_experts") or 0, cfg["moe_intermediate_size"]
+    if fd:
+        for nm, k in (("dw1", "gate_proj"), ("dw2", "down_proj"), ("dw3", "up_proj")):
+            d[nm] = np.stack([st.get(p.format(l) + f"{k}.weight") for l in range(fd)])
+
+    def expert(l, e, nm):
+        k = {"w1": "gate_proj", "w2": "down_proj", "w3": "up_proj"}[nm]
+        old = p.format(l) + f"experts.{e}.{k}.weight"
+        if old in st:
+            return st.get(old)
+        if nm == "w2":
+            return st.get(p.format(l) + "experts.down_proj")[e]
+        gu = st.get(p.format(l) + "experts.gate_up_proj")[e]
+        return gu[:mh] if nm == "w1" else gu[mh:]
+
+    ls = range(fd, L)
+    for nm in ("w1", "w2", "w3"):
+        d[nm] = np.stack([np.stack([expert(l, e, nm) for e in range(E)]) for l in ls])
+    d["wr"] = np.stack([st.get(p.format(l) + "gate.weight") for l in ls])
+    if S:     # one shared MLP of width S * mh = S experts of width mh (SwiGLU is separable by hidden unit)
+        g = lambda l, k: st.get(p.format(l) + f"shared_experts.{k}.weight")
+        d["ws1"] = np.stack([g(l, "gate_proj").reshape(S, mh, -1) for l in ls])
+        d["ws3"] = np.stack([g(l, "up_proj").reshape(S, mh, -1) for l in ls])
+        d["ws2"] = np.stack([g(l, "down_proj").reshape(-1, S, mh).transpose(1, 0, 2) for l in ls])
+    kw = dict(E=E, K=K, n_shared=S, first_dense=fd, moe_hidden=mh,
+              route_scale=float(cfg.get("routed_scaling_factor") or 1.0))
+    if arch == "DeepseekV3ForCausalLM":
+        bk = p.format(fd) + "gate.e_score_correction_bias"
+        if bk in st:
+            d["rbias"] = np.stack([st.get(p.format(l) + "gate.e_score_correction_bias") for l in ls])
+        kw.update(router="sigmoid", norm_topk=bool(cfg.get("norm_topk_prob", True)),
+                  n_group=int(cfg.get("n_group") or 1), topk_group=int(cfg.get("topk_group") or 1))
+    return kw
+
+
+def _mla_weights(cfg, st, d, L, H, sc=None, theta=10000.0):
     """DeepSeek-V2/V3 latent attention -> hardwire's MLA format (see model.FloatLlama._mla)"""
     p = "model.layers.{}.self_attn."
     nd, rd, vd = cfg["qk_nope_head_dim"], cfg["qk_rope_head_dim"], cfg["v_head_dim"]
@@ -260,7 +367,19 @@ def _mla_weights(cfg, st, d, L, H):
     d["kv_norm"] = np.stack([g(l, "kv_a_layernorm.weight") for l in range(L)])
     d["wkvb"] = np.stack([g(l, "kv_b_proj.weight") for l in range(L)])
     d["wo"] = np.stack([g(l, "o_proj.weight") for l in range(L)])
-    return dict(q_lora=ql, kv_lora=C, rope_dim=rd, nope_dim=nd, v_dim=vd, attn_scale=(nd + rd) ** -0.5)
+    scale, freqs = (nd + rd) ** -0.5, None
+    if sc and sc.get("rope_type", sc.get("type")) == "yarn":
+        freqs, af, factor = yarn_inv_freq(theta, rd, sc, cfg.get("max_position_embeddings", 4096))
+        msa = sc.get("mscale_all_dim", 0)
+        if msa:
+            m = 0.1 * msa * math.log(factor) + 1.0 if factor > 1 else 1.0
+            scale *= m * m
+        if abs(af - 1.0) > 1e-9:    # cos/sin factor: scales q_pe and k_pe, fold it into their rows
+            for k_, n_, g_ in (("wqb", nd, H), ("wkva", C, 1)):
+                w_ = d[k_].reshape(L, g_, n_ + rd, -1)
+                w_[:, :, n_:] *= F32(af)
+                d[k_] = w_.reshape(L, g_ * (n_ + rd), -1)
+    return dict(q_lora=ql, kv_lora=C, rope_dim=rd, nope_dim=nd, v_dim=vd, attn_scale=scale, rope_freqs=freqs)
 
 
 # ------------------------------------------------------------------ tokenizer

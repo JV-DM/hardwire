@@ -52,17 +52,23 @@ module llm_engine #(parameter MEMDIR = "./")(
   localparam NE = @NE@, TOPK = @TOPK@, GF = @GF@;        // mixture of experts (NE = 1: dense model)
   localparam RHS = @RHS@;                                 // rotary segment (head size; MLA: rope_dim)
   localparam RT = 8 * R;                                  // router logits compared per cycle in top-k
+  // router kind: RSIG = 0 softmax over the top-k logits (Mixtral); RSIG = 1 sigmoid scores + selection
+  // bias (DeepSeek-V3 / Kimi K2), gates normalized when RNORM; NGRP groups of GSZ experts, of which the
+  // TKG groups with the largest sum of their two best choices compete
+  localparam RSIG = @RSIG@, RNORM = @RNORM@, NGRP = @NGRP@, GSZ = NE / NGRP, TKG = @TKG@;
   localparam XROWS = ((DIM / 8 + R - 1) / R) * R;
 
   // ------------------------------------------------------------------ small read-only memories
   reg [IW-1:0]   prog  [0:@N_PROG@-1];
   reg [8*16-1:0] ncrom [0:@N_NC@/8-1];       // norm gains, 8 per word (padded by R rows)
   reg [24:0]     rsqrom [0:(1<<MANT)-1];
+  reg [23:0]     rbrom  [0:@N_RB@-1];      // router selection bias (Q15), sigmoid routers
   reg [15:0]     exprom [0:(1<<UF)-1];
   initial begin
     $readmemh({MEMDIR, "prog.hex"}, prog);
     $readmemh({MEMDIR, "nc.hex"}, ncrom);
     $readmemh({MEMDIR, "rsq.hex"}, rsqrom);
+    $readmemh({MEMDIR, "rb.hex"}, rbrom);
     $readmemh({MEMDIR, "exp2.hex"}, exprom);
   end
 
@@ -106,7 +112,7 @@ module llm_engine #(parameter MEMDIR = "./")(
   // ------------------------------------------------------------------ state
   localparam S_IDLE = 0, S_FETCH = 1, S_EMB = 2, S_N1 = 3, S_N2 = 4, S_N3 = 5, S_MV = 6, S_MVF = 7,
              S_ROPE = 8, S_KV = 9, S_A1 = 10, S_A2 = 11, S_DIV = 12, S_A4 = 13, S_SILU = 14, S_DONE = 15,
-             S_AQ = 16, S_TK = 17, S_TG = 18, S_TD = 19;
+             S_AQ = 16, S_TK = 17, S_TG = 18, S_TD = 19, S_GS = 20, S_GK = 21;
   reg [4:0] st;
   assign busy = (st != S_IDLE);
   reg [@TOKW@-1:0] tok;
@@ -134,7 +140,12 @@ module llm_engine #(parameter MEMDIR = "./")(
   reg [15:0] egs [0:TOPK-1];
   reg [31:0] gsum, grec, gdr;
   reg [15:0] tj, te, tbi;
-  reg signed [AB-1:0] tbest;
+  reg signed [31:0] tbest;
+  reg signed [31:0] gb1, gb2;            // best two choices of the group being scanned
+  reg gh1, gh2;
+  reg [7:0] tgi;
+  reg signed [31:0] gsc [0:NGRP-1];      // group scores
+  reg [NGRP-1:0] gmask;                  // groups allowed to compete
   reg thave;
   reg signed [47:0] best;
   reg [@TOKW@-1:0] besti;
@@ -214,6 +225,23 @@ module llm_engine #(parameter MEMDIR = "./")(
     assign bq[gb] = (bprod[gb] + ((rw[23:17] == 0) ? 64'sd0 : (64'sd1 <<< (rw[23:17] - 1)))) >>> rw[23:17];
   end endgenerate
 
+  // ---------------- router choice values: RT experts per cycle. Sigmoid routers look the sigmoid of the
+  // logit up in the SiLU-table ROM (its 8R read ports) and add the expert's selection bias.
+  wire rsel = RSIG && (st == S_TK || st == S_TG || st == S_GS);
+  wire [@SLAW@-1:0] radr [0:RT-1];
+  wire signed [31:0] rcv [0:RT-1];       // choice value of expert ridx[q]
+  wire [31:0] ridx [0:RT-1];
+  genvar gq2;
+  generate for (gq2 = 0; gq2 < RT; gq2 = gq2 + 1) begin : rch
+    assign ridx[gq2] = (st == S_TG) ? sel[tj] : (st == S_GS) ? (tgi * GSZ + te + gq2) : (te + gq2);
+    wire [31:0] rix = (ridx[gq2] < NE) ? ridx[gq2] : 0;
+    wire signed [AB-1:0] lg = rlog[rix];
+    assign radr[gq2] = f_lut + {{(32-AB){1'b0}}, ~lg[AB-1], lg[AB-2:0]};   // lg + 2^(AB-1)
+    wire signed [15:0] sg = silu_q[16*gq2 +: 16];
+    wire signed [23:0] bs = rbrom[f_c + rix];
+    assign rcv[gq2] = RSIG ? ($signed({{16{sg[15]}}, sg}) + $signed({{8{bs[23]}}, bs})) : $signed({{(32-AB){lg[AB-1]}}, lg});
+  end endgenerate
+
   // ---------------- vector units: R rows x 8 lanes per cycle (embedding, rmsnorm, silu*h3, rope)
   wire [@NBW@-1:0] ebank = tok % NB;
   wire [23:0] erq = rq_q[ebank*24 +: 24];
@@ -260,7 +288,7 @@ module llm_engine #(parameter MEMDIR = "./")(
       wire signed [AB-1:0] h1 = ra_row[AB*gl +: AB];
       wire signed [AB-1:0] h3 = rb_row[AB*gl +: AB];
       wire signed [17:0] sx = (h1 >>> SLSH) + AOFF;
-      assign silu_a[@SLAW@*(gr*8 + gl) +: @SLAW@] = f_lut + sx[15:0];
+      assign silu_a[@SLAW@*(gr*8 + gl) +: @SLAW@] = rsel ? radr[gr*8 + gl] : f_lut + sx[15:0];
       wire signed [15:0] sl = silu_q[16*(gr*8 + gl) +: 16];
       wire signed [63:0] hp_ = sl * h3 * $signed({1'b0, f_M});
       wire signed [63:0] hq = (hp_ + ((f_S == 0) ? 64'sd0 : (64'sd1 <<< (f_S - 1)))) >>> f_S;
@@ -413,7 +441,8 @@ module llm_engine #(parameter MEMDIR = "./")(
         end
         S_MVF: begin
           if (f_op == @OP_ROUTE@) begin
-            st <= S_TK; tj <= 0; te <= 0; thave <= 1'b0; used <= 0;
+            tj <= 0; te <= 0; thave <= 1'b0; used <= 0; gmask <= {NGRP{1'b1}};
+            if (NGRP > 1) begin st <= S_GS; tgi <= 0; gh1 <= 1'b0; gh2 <= 1'b0; end else st <= S_TK;
           end else begin
             if (f_mode == @MODE_LOGITS@) begin tok_out <= besti; best_logit <= best; end
             pc <= pc + 1; st <= S_FETCH;
@@ -422,14 +451,16 @@ module llm_engine #(parameter MEMDIR = "./")(
         // top-k: TOPK scans over the NE router logits, RT per cycle, in ascending order with a strict
         // comparison (ties -> lowest index)
         S_TK: begin : tkb
-          reg signed [AB-1:0] bv;
+          reg signed [31:0] bv;
           reg [15:0] bi;
           reg bh;
           integer q;
           bv = tbest; bi = tbi; bh = thave;
           for (q = 0; q < RT; q = q + 1)
             if (te + q < NE)
-              if (!used[te + q] && (!bh || rlog[te + q] > bv)) begin bv = rlog[te + q]; bi = te + q; bh = 1'b1; end
+              if (!used[te + q] && gmask[(te + q) / GSZ] && (!bh || rcv[q] > bv)) begin
+                bv = rcv[q]; bi = te + q; bh = 1'b1;
+              end
           if (te + RT >= NE) begin
             sel[tj] <= bi;
             used[bi] <= 1'b1;
@@ -448,20 +479,54 @@ module llm_engine #(parameter MEMDIR = "./")(
           gd = rlog[sel[0]] - rlog[sel[tj]];
           gu = (gd * $signed({1'b0, f_M})) >>> f_S;
           gip = gu >> UF;
-          ge = (gip >= 16) ? 16'd0 : (exprom[gu[UF-1:0]] >> gip[4:0]);
+          ge = RSIG ? silu_q[15:0] : (gip >= 16) ? 16'd0 : (exprom[gu[UF-1:0]] >> gip[4:0]);
           egs[tj] <= ge;
           gsum <= gsum + ge;
-          if (tj == TOPK - 1) begin st <= S_TD; dcnt <= 31; grec <= 0; gdr <= 0; end else tj <= tj + 1;
+          if (tj == TOPK - 1) begin
+            if (RSIG && !RNORM) begin grec <= 32'd1 << (RECF - 15); pc <= pc + 1; st <= S_FETCH; end
+            else begin st <= S_TD; dcnt <= 31; grec <= 0; gdr <= 0; end
+          end else tj <= tj + 1;
         end
         // rec = 2^RECF / sum of the gate exponents (restoring divider, one bit per cycle)
         S_TD: begin : tdb
           reg [32:0] trial;
           reg [31:0] remx;
           remx = {gdr[30:0], (dcnt == RECF) ? 1'b1 : 1'b0};
-          trial = {1'b0, remx} - {1'b0, gsum};
+          trial = {1'b0, remx} - {1'b0, (gsum == 0) ? 32'd1 : gsum};
           if (!trial[32]) begin gdr <= trial[31:0]; grec <= {grec[30:0], 1'b1}; end
           else begin gdr <= remx; grec <= {grec[30:0], 1'b0}; end
           if (dcnt == 0) begin pc <= pc + 1; st <= S_FETCH; end else dcnt <= dcnt - 1;
+        end
+        // group scores: the sum of the two best choices of each group, RT experts per cycle
+        S_GS: begin : gsb
+          reg signed [31:0] v1, v2;
+          reg k1, k2;
+          integer q;
+          v1 = gb1; v2 = gb2; k1 = gh1; k2 = gh2;
+          for (q = 0; q < RT; q = q + 1)
+            if (te + q < GSZ) begin
+              if (!k1 || rcv[q] > v1) begin v2 = v1; k2 = k1; v1 = rcv[q]; k1 = 1'b1; end
+              else if (!k2 || rcv[q] > v2) begin v2 = rcv[q]; k2 = 1'b1; end
+            end
+          if (te + RT >= GSZ) begin
+            gsc[tgi] <= v1 + v2;
+            gh1 <= 1'b0; gh2 <= 1'b0; te <= 0;
+            if (tgi == NGRP - 1) begin st <= S_GK; tj <= 0; gmask <= 0; end else tgi <= tgi + 1;
+          end else begin
+            gb1 <= v1; gb2 <= v2; gh1 <= k1; gh2 <= k2; te <= te + RT;
+          end
+        end
+        // keep the TKG best groups (ties: lowest index), one per cycle
+        S_GK: begin : gkb
+          reg signed [31:0] bv;
+          reg [7:0] bi;
+          reg bh;
+          integer q;
+          bh = 1'b0; bv = 0; bi = 0;
+          for (q = 0; q < NGRP; q = q + 1)
+            if (!gmask[q] && (!bh || gsc[q] > bv)) begin bv = gsc[q]; bi = q; bh = 1'b1; end
+          gmask[bi] <= 1'b1;
+          if (tj == TKG - 1) begin st <= S_TK; tj <= 0; te <= 0; thave <= 1'b0; end else tj <= tj + 1;
         end
         S_ROPE: begin
           for (b = 0; b < R; b = b + 1) if ((i*R + b) * 8 < f_n) actm[(f_a >> 3) + i*R + b] <= rope_row[b];
@@ -668,6 +733,8 @@ def gen_engine(params) -> str:
     rep = dict(params)
     rep.setdefault("RHS", params["HS"])
     rep.setdefault("VFK", 0)
+    for k_, v_ in dict(RSIG=0, RNORM=1, NGRP=1, TKG=1, N_RB=1).items():
+        rep.setdefault(k_, v_)
     for nm, v in params["lay"].items():
         rep[f"L_{nm.upper()}"] = v
     bl = lambda n: max(1, (int(n) - 1).bit_length())

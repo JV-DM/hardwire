@@ -130,6 +130,16 @@ mask ROM: every token and logit matches the integer model and the cycle model is
 Per-head matrices with few rows (W_uv,h has v_dim rows) keep only that many banks busy, so on
 dies with many banks MLA layers run below the engine's peak; the planner counts this exactly.
 
-Hugging Face DeepSeek-V2/V3 checkpoints whose layers are all dense convert directly
-(see [models.md](models.md)). Their routed-expert layers use sigmoid scores with a selection bias
-and a scaling factor, which the router does not compute yet, so those checkpoints are refused for now.
+Hugging Face DeepSeek-V3 and Kimi K2 checkpoints convert directly (see [models.md](models.md)).
+
+### DeepSeek-V3 / Kimi K2 routing
+
+The router has a second mode for these models: each expert's score is the sigmoid of its logit
+(looked up in a table, Q15) plus a learned selection bias; with expert groups (DeepSeek-V3: 8
+groups, the best 4 compete) the sum of each group's two best scores decides which groups take
+part; the k best scores win; the gates are the chosen sigmoids divided by their sum. The routed
+scaling factor (2.5 for DeepSeek-V3, 2.827 for Kimi K2) is folded into the experts' output scales.
+Leading dense layers (`first_k_dense_replace`) and an expert width different from the dense FFN
+width are supported. `tests/test_mla_chip.py` and `tests/test_hf.py` check all of this bit for
+bit against the integer model, including Kimi-K2- and DeepSeek-V3-shaped models converted from
+`transformers`, YaRN rotary and fp8 checkpoints.

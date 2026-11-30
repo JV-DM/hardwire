@@ -81,7 +81,8 @@ simulates the whole chip in software, which is slow for anything beyond a few mi
 | Mistral | `MistralForCausalLM` | sliding-window attention must be at least `--context` |
 | Mixtral | `MixtralForCausalLM` | mixture of experts |
 | TinyLlama, SmolLM, OpenLLaMA, … | `LlamaForCausalLM` | anything that is a plain Llama |
-| DeepSeek-V2/V3 shapes with dense layers only | `DeepseekV3ForCausalLM`, `DeepseekV2ForCausalLM` | multi-head latent attention, with or without query compression; plain rotary only |
+| DeepSeek-V3, Kimi K2 | `DeepseekV3ForCausalLM` | multi-head latent attention (with or without query compression), leading dense layers, routed experts with sigmoid scores + selection bias, group-limited top-k, routed scaling factor, shared experts, YaRN rotary; fp8 block-scaled checkpoints are read directly |
+| DeepSeek-V2 | `DeepseekV2ForCausalLM` | latent attention; routed experts only with `norm_topk_prob` and greedy top-k |
 
 ## What is refused, and why
 
@@ -89,7 +90,7 @@ The converter stops with a message instead of producing a chip that computes som
 
 | model | reason |
 |---|---|
-| DeepSeek-V2/V3, Kimi K2 with routed experts | their latent attention is supported, but their expert layers are not yet: V3 and K2 score experts with a sigmoid plus a selection bias, pick them group by group and scale the result; V2 does not renormalise its gates; and the first layers are dense while the rest are experts. The chip's router computes a softmax over the top-k logits in every layer. `hardwire plan` sizes these models (Kimi K2 included) |
+| DeepSeek-V2 without `norm_topk_prob` (V2-Lite) or with group-limited greedy top-k | its gates are a softmax over all experts, not renormalised over the chosen ones |
 | Qwen2, Qwen2.5 | biases on the query/key/value projections, which the engine has no wiring for |
 | Qwen2-MoE | the same biases, plus a gated shared expert |
 | Qwen3 | an extra normalisation on queries and keys |
@@ -97,7 +98,7 @@ The converter stops with a message instead of producing a chip that computes som
 | Phi | LayerNorm, biases and rotary on only part of each head |
 | any model with `attention_bias` or `mlp_bias` | biases are not supported |
 | activation other than SiLU | the chip's feed-forward block is SwiGLU |
-| other rotary scalings (`linear`, `dynamic`, `yarn`, …) | only plain and Llama 3 rotary are supported (latent attention: plain only) |
+| other rotary scalings (`linear`, `dynamic`, …) | plain and Llama 3 rotary; YaRN for latent-attention models |
 | Mistral with `sliding_window` below `--context` | the chip attends to the whole context; lower `--context` or use a model without the window |
 | PyTorch `.bin` checkpoints | only safetensors is read; most models on the Hub ship both |
 
