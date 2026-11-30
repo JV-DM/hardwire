@@ -12,9 +12,9 @@ Process nodes other than ihp130 use estimated densities, clocks and energies (se
 | llama-3.1-70b | 70.55B | n5 | int4 | 4096 × 1 | chips on boards | 7 | 4,036 | 2,507 | 14,010 | 57 / 189 |
 | mixtral-8x7b | 46.70B | n5 | int4 | 4096 × 1 | chips on boards | 4 | 2,331 | 9,143 | 33,277 | 36 / 89 |
 | llama-3.1-405b | 405.85B | n5 | int4 | 4096 × 1 | chips on boards | 33 | 20,930 | 807 | 23,620 | 199 / 1,694 |
-| deepseek-v3 | 671.03B | n5 | int4 | 4096 × 1 | chips on boards | 51 | 31,387 | 659 | 11,396 | 225 / 304 |
-| kimi-k2 | 1.03T | n5 | int4 | 4096 × 1 | chips on boards | 77 | 47,264 | 981 | 37,312 | 337 / 552 |
-| kimi-k2 | 1.03T | n3 | ternary | 4096 × 1 | chips on boards | 32 | 19,366 | 1,346 | 31,007 | 158 / 236 |
-| kimi-k2 | 1.03T | n3 | ternary | 4096 × 16 | chips on boards | 34 | 20,445 | 1,336 | 31,441 | 167 / 246 |
-| deepseek-v3 | 671.03B | n3 | ternary | 4096 × 1 | wafer | 23 | 14,133 | 940 | 9,854 | 116 / 146 |
-| kimi-k2 | 1.03T | n3 | ternary | 4096 × 1 | wafer | 36 | 22,083 | 1,633 | 34,579 | 181 / 271 |
+| deepseek-v3 | 671.03B | n5 | int4 | 4096 × 1 | chips on boards | 51 | 31,200 | 527 | 9,087 | 222 / 286 |
+| kimi-k2 | 1.03T | n5 | int4 | 4096 × 1 | chips on boards | 77 | 47,180 | 843 | 31,107 | 335 / 516 |
+| kimi-k2 | 1.03T | n3 | ternary | 4096 × 1 | chips on boards | 32 | 19,308 | 1,104 | 24,782 | 157 / 220 |
+| kimi-k2 | 1.03T | n3 | ternary | 4096 × 16 | chips on boards | 34 | 20,378 | 1,096 | 25,112 | 166 / 229 |
+| deepseek-v3 | 671.03B | n3 | ternary | 4096 × 1 | wafer | 23 | 14,093 | 733 | 7,558 | 115 / 139 |
+| kimi-k2 | 1.03T | n3 | ternary | 4096 × 1 | wafer | 36 | 22,063 | 1,302 | 27,074 | 180 / 251 |

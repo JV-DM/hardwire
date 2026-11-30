@@ -70,7 +70,8 @@ the floating-point model's text. It accepts the same engine-size options.
 ## Models
 
 The engine supports the Llama architecture: RMSNorm, rotary embeddings, grouped-query
-attention, SwiGLU, and an embedding shared with the classifier. It also supports
+attention, SwiGLU, and an embedding that is shared with the classifier or stored as its own
+table. It also supports
 **mixture-of-experts** feed-forward layers in the Mixtral / DeepSeek style:
 
 - a router picks the top-k experts per token (ties go to the lowest index);
@@ -78,8 +79,8 @@ attention, SwiGLU, and an embedding shared with the classifier. It also supports
 - each chosen expert's output is added to the residual scaled by its gate;
 - optional shared experts are always on.
 
-Latent attention (DeepSeek-V3 / Kimi K2) is planned; the multi-chip planner already
-estimates it.
+It also supports **multi-head latent attention** (MLA, from DeepSeek-V2/V3 and Kimi K2), see
+below.
 
 Models come as llama2.c `.bin` files or as hardwire `.npz` files. To make a mixture-of-experts
 model from a dense one ("upcycling": every expert starts as a copy of the feed-forward block):
@@ -105,3 +106,30 @@ weights).
 | combine | the last expert matrix adds its output × gate to the residual | — |
 
 All experts are in the weight ROM; only the chosen ones are read for a token.
+
+### Multi-head latent attention (DeepSeek-V3, Kimi K2)
+
+MLA caches one small latent vector per token instead of a key and a value per head: for
+Kimi K2, 512 + 64 values per token and layer instead of 2 × 64 heads × 128. The chip runs it
+in the "absorbed" form used for decoding, so the latent is never expanded back into per-head
+keys and values:
+
+| step | instruction | notes |
+|---|---|---|
+| query latent | `MATVEC` W_qa, then `NORM` of that activation vector | the norm reads an activation instead of the residual (mode `ASRC`, 1/n and ε in the instruction) |
+| per-head queries | `MATVEC` W_q,nope; per head `MATVEC` W_q,rope,h and W_uk,hᵀ | W_uk,hᵀ turns head h's query into the latent's coordinates, so it can be scored against the cache directly |
+| key latent | `MATVEC` W_dkv, `NORM` of the first kv_lora values in place, `ROPE` on the last rope_dim | the cache entry is [c_kv, k_pe] |
+| attention | `KVSTORE`, `ATTN` with one key head shared by all heads | values are read from the key cache (no value cache); scores = q_c·c_kv + q_pe·k_pe |
+| output | per head `MATVEC` W_uv,h on the c_kv part of its output, then `MATVEC` W_o adding to the residual | |
+
+The two score terms are quantized to the same scale (per-row scales of the query matrices are
+chosen so that s(q_c)·s(c_kv) = s(q_pe)·s(k_pe)). `tests/test_mla_chip.py` runs random MLA models,
+with and without query compression, with mixture-of-experts layers, ternary weights and the
+mask ROM: every token and logit matches the integer model and the cycle model is exact.
+
+Per-head matrices with few rows (W_uv,h has v_dim rows) keep only that many banks busy, so on
+dies with many banks MLA layers run below the engine's peak; the planner counts this exactly.
+
+Hugging Face DeepSeek-V2/V3 checkpoints whose layers are all dense convert directly
+(see [models.md](models.md)). Their routed-expert layers use sigmoid scores with a selection bias
+and a scaling factor, which the router does not compute yet, so those checkpoints are refused for now.

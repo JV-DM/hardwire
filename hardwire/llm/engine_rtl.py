@@ -50,6 +50,7 @@ module llm_engine #(parameter MEMDIR = "./")(
   localparam IW = @IW@, NB = @NB@, AP = @AP@, NPASS = @NPASS@, KSL = @KSL@, WPC = @WPC@, PPC = @PPC@, WBL = @WBL@;
   localparam SEQG = SEQ / PPC, R = @R@;
   localparam NE = @NE@, TOPK = @TOPK@, GF = @GF@;        // mixture of experts (NE = 1: dense model)
+  localparam RHS = @RHS@;                                 // rotary segment (head size; MLA: rope_dim)
   localparam RT = 8 * R;                                  // router logits compared per cycle in top-k
   localparam XROWS = ((DIM / 8 + R - 1) / R) * R;
 
@@ -112,7 +113,7 @@ module llm_engine #(parameter MEMDIR = "./")(
   reg [@POSW@-1:0] pos;
   reg [15:0] i;            // element / row-group counter
   reg [11:0] wi;           // word counter inside a row
-  reg [3:0]  w;            // word inside a head
+  reg [11:0] w;            // word inside a head
   reg [7:0]  hp;           // attention pass (AP heads each)
   reg [@POSW@:0] t;        // attention position
   reg signed [47:0] acc [0:NB-1];
@@ -148,6 +149,8 @@ module llm_engine #(parameter MEMDIR = "./")(
       S_KV:    rowa_a = (f_a >> 3) + i;
       S_ROPE:  rowa_a = (f_a >> 3) + i * R;
       S_SILU:  rowa_a = (f_a >> 3) + i * R;
+      S_N1:    rowa_a = (f_a >> 3) + i * R;     // NORM of an activation vector (mode ASRC)
+      S_N3:    rowa_a = (f_a >> 3) + i * R;
       default: rowa_a = 0;
     endcase
     rowb_a = (st == S_KV) ? ((f_c >> 3) + i) : ((f_c >> 3) + i * R);
@@ -219,10 +222,19 @@ module llm_engine #(parameter MEMDIR = "./")(
   wire [8*AB-1:0] silu_row [0:R-1];
   wire [8*AB-1:0] rope_row [0:R-1];
   wire signed [47:0] sqr [0:R-1];
+  wire nact = (f_op == @OP_NORM@) && (f_mode == @MODE_ASRC@);
+  wire [15:0] nlen = nact ? f_n : DIM;
   genvar gl;
   generate for (gr = 0; gr < R; gr = gr + 1) begin : vr
     wire [63:0] eword = crom_q[ebank*R*64 + gr*64 +: 64];
-    wire [8*XW-1:0] xr = xrow[i*R + gr];
+    // norm source: the residual row, or (mode ASRC) the activation row sign-extended to XW bits
+    wire [8*XW-1:0] xres = xrow[i*R + gr];
+    wire [8*XW-1:0] xact;
+    for (gl = 0; gl < 8; gl = gl + 1) begin : xa
+      wire signed [AB-1:0] av = rowA[gr][AB*gl +: AB];
+      assign xact[XW*gl +: XW] = {{(XW-AB){av[AB-1]}}, av};
+    end
+    wire [8*XW-1:0] xr = nact ? xact : xres;
     wire [8*16-1:0] ncw = ncrom[(f_c >> 3) + i*R + gr];
     wire [8*AB-1:0] ra_row = rowA[gr];
     wire [8*AB-1:0] rb_row = rowB[gr];
@@ -265,7 +277,7 @@ module llm_engine #(parameter MEMDIR = "./")(
       assign prow[AB*(2*gl+1) +: AB] = satab(r1);
     end
     // rope table word: 4 consecutive frequencies of this row
-    assign rope_a[@ROAW@*gr +: @ROAW@] = pos * (HS/8) + (((i*R + gr)*8) % HS) / 8;
+    assign rope_a[@ROAW@*gr +: @ROAW@] = pos * (RHS/8) + (((i*R + gr)*8) % RHS) / 8;
     reg signed [47:0] sq;
     integer kq;
     always @* begin
@@ -278,11 +290,11 @@ module llm_engine #(parameter MEMDIR = "./")(
   integer kr;
   always @* begin
     sq8 = 0;
-    for (kr = 0; kr < R; kr = kr + 1) sq8 = sq8 + sqr[kr];
+    for (kr = 0; kr < R; kr = kr + 1) if ((i*R + kr) * 8 < nlen) sq8 = sq8 + sqr[kr];
   end
 
   // ---------------- rmsnorm: 1/sqrt from the sum of squares
-  wire [63:0] mean = ((ss * DIVM) >> DIVS) + EPS;
+  wire [63:0] mean = nact ? (((ss * f_M) >> DIVS) + f_w) : (((ss * DIVM) >> DIVS) + EPS);
   wire [63:0] mean1 = (mean == 0) ? 64'd1 : mean;
   wire [6:0]  nb = bitlen(mean1);
   wire [6:0]  e0 = (nb > MANT) ? (nb - MANT) : 7'd0;
@@ -363,7 +375,7 @@ module llm_engine #(parameter MEMDIR = "./")(
         end
         S_N1: begin
           ss <= ss + sq8;
-          if ((i + 1) * R * 8 >= DIM) st <= S_N2; else i <= i + 1;
+          if ((i + 1) * R * 8 >= nlen) st <= S_N2; else i <= i + 1;
         end
         S_N2: begin r <= rnew; i <= 0; st <= S_N3; end
         S_N3: begin
@@ -577,10 +589,11 @@ module llm_mems #(parameter MEMDIR = "./")(
   reg [@NB@*@R@*64-1:0] crom [0:@N_C@-1];
   reg [@NB@*24-1:0] rqrom [0:@N_RQ@-1];
   reg [15:0] silurom [0:@N_SILU@-1];
-  reg [4*16-1:0] cosrom [0:@SEQ@*@HS@/8-1];
-  reg [4*16-1:0] sinrom [0:@SEQ@*@HS@/8-1];
+  reg [4*16-1:0] cosrom [0:@SEQ@*@RHS@/8-1];
+  reg [4*16-1:0] sinrom [0:@SEQ@*@RHS@/8-1];
   reg [@PPC@*@KVD@*@AB@-1:0] kc [0:@NL@*@SEQ@/@PPC@-1];
-  reg [@PPC@*@KVD@*@AB@-1:0] vc [0:@NL@*@SEQ@/@PPC@-1];
+  // latent attention (VFK = 1): values are read from the key cache, no value cache
+  reg [@PPC@*@KVD@*@AB@-1:0] vc [0:(@VFK@ ? 1 : @NL@*@SEQ@/@PPC@)-1];
   reg [@AP@*@PPC@*32-1:0] scb [0:@SEQ@/@PPC@-1];
   initial begin
     if (@N_W@ > 0) $readmemh({MEMDIR, "wrom.hex"}, wrom);
@@ -617,12 +630,12 @@ module llm_mems #(parameter MEMDIR = "./")(
     assign sin_q[64*gq +: 64] = sinrom[rope_a[@ROAW@*gq +: @ROAW@]];
   end endgenerate
   assign k_q = kc[kv_a];
-  assign v_q = vc[kv_a];
+  assign v_q = @VFK@ ? kc[kv_a] : vc[kv_a];
   assign sc_q = scb[sc_a];
   always @(posedge clk) begin
     if (kv_we) begin
       kc[kv_a][kv_sl*8*@AB@ +: 8*@AB@] <= k_d;
-      vc[kv_a][kv_sl*8*@AB@ +: 8*@AB@] <= v_d;
+      if (!@VFK@) vc[kv_a][kv_sl*8*@AB@ +: 8*@AB@] <= v_d;
     end
     if (sc_we) scb[sc_a] <= sc_d;
   end
@@ -653,12 +666,14 @@ def gen_engine(params) -> str:
         dec.append(f"  wire [{w - 1}:0] f_{name} = ins[{off + w - 1}:{off}];\n")
         off += w
     rep = dict(params)
+    rep.setdefault("RHS", params["HS"])
+    rep.setdefault("VFK", 0)
     for nm, v in params["lay"].items():
         rep[f"L_{nm.upper()}"] = v
     bl = lambda n: max(1, (int(n) - 1).bit_length())
     rep.update(WAW=bl(max(params["N_W"], 1)), CAW=bl(params["N_C"]), RQAW=bl(params["N_RQ"]),
                KVAW=bl(params["NL"] * params["SEQ"] // params["PPC"]), SCAW=bl(params["SEQ"] // params["PPC"]),
-               SLAW=bl(params["N_SILU"]), ROAW=bl(params["SEQ"] * params["HS"] // 8),
+               SLAW=bl(params["N_SILU"]), ROAW=bl(params["SEQ"] * params.get("RHS", params["HS"]) // 8),
                KSLW=bl(params["KSL"] * params["PPC"]), NBW=bl(params["NB"]), N_WM=max(params["N_W"], 1))
     rep.update(TOKW=max(1, (params["VOCAB"] - 1).bit_length()), POSW=max(1, (params["SEQ"] - 1).bit_length()),
                DECODE="".join(dec))

@@ -26,10 +26,26 @@ class LlamaConfig:
     n_experts: int = 0         # mixture of experts: routed experts per layer (0 = dense FFN)
     top_k: int = 0             # experts used per token
     n_shared: int = 0          # always-on shared experts per layer
+    rope_theta: float = 10000.0  # rotary base (Llama 3: 500000)
+    # multi-head latent attention (DeepSeek-V2/V3, Kimi K2); kv_lora = 0: ordinary attention
+    q_lora: int = 0            # query compression rank (0: queries straight from x)
+    kv_lora: int = 0           # compressed KV latent (the only thing cached, with the rope key)
+    rope_dim: int = 0          # rotary part of each query / the shared rotary key
+    nope_dim: int = 0          # non-rotary part of each query / key head
+    v_dim: int = 0             # value head size
+    attn_scale: float = 0.0    # softmax scale (0: 1/sqrt(nope_dim + rope_dim))
 
     @property
     def moe(self):
         return self.n_experts > 0
+
+    @property
+    def mla(self):
+        return self.kv_lora > 0
+
+    @property
+    def mla_scale(self):
+        return self.attn_scale or 1.0 / np.sqrt(self.nope_dim + self.rope_dim)
 
     @property
     def head_size(self):
@@ -54,8 +70,15 @@ class LlamaWeights:
         ffn = 3 * c.dim * c.hidden_dim
         if c.moe:
             ffn = (c.n_experts + c.n_shared) * ffn + c.n_experts * c.dim
-        return (c.vocab_size * c.dim + c.n_layers * (2 * c.dim + 2 * c.dim * c.dim + 2 * c.dim * c.kv_dim
-                                                      + ffn) + c.dim)
+        if c.mla:
+            H = c.n_heads
+            att = ((c.q_lora * c.dim + c.q_lora + H * (c.nope_dim + c.rope_dim) * c.q_lora) if c.q_lora
+                   else H * (c.nope_dim + c.rope_dim) * c.dim)
+            att += (c.kv_lora + c.rope_dim) * c.dim + c.kv_lora + H * (c.nope_dim + c.v_dim) * c.kv_lora \
+                + c.dim * H * c.v_dim
+        else:
+            att = 2 * c.dim * c.dim + 2 * c.dim * c.kv_dim
+        return c.vocab_size * c.dim + c.n_layers * (2 * c.dim + att + ffn) + c.dim
 
 
 def load_llama2c(path: str) -> LlamaWeights:
@@ -92,6 +115,16 @@ def load_llama2c(path: str) -> LlamaWeights:
     return LlamaWeights(cfg, d)
 
 
+def rope_freq(W, j):
+    """rotary frequency of pair j within a head: explicit table (W.rope_freqs, e.g. Llama 3 scaled
+    rope) or theta^(-2j/head_size) (MLA: over rope_dim). Pairs are adjacent elements (2j, 2j+1), as in llama2.c."""
+    fr = getattr(W, "rope_freqs", None)
+    if fr is not None:
+        return F32(fr[j])
+    hs = W.cfg.rope_dim if W.cfg.mla else W.cfg.head_size
+    return F32(1.0) / np.power(F32(W.cfg.rope_theta), F32(2 * j) / F32(hs))
+
+
 # ----------------------------------------------------------------------------- mixture of experts
 # Format (.npz): everything of a dense model plus, per layer, a router `wr` (E x dim) and experts
 # w1/w3 (E x hidden x dim), w2 (E x dim x hidden); optional shared experts ws1/ws2/ws3 (S x ...).
@@ -101,9 +134,10 @@ def load_llama2c(path: str) -> LlamaWeights:
 def save_model(path: str, W: LlamaWeights):
     c = W.cfg
     meta = np.array([c.dim, c.hidden_dim, c.n_layers, c.n_heads, c.n_kv_heads, c.vocab_size, c.seq_len,
-                     c.n_experts, c.top_k, c.n_shared], np.int64)
+                     c.n_experts, c.top_k, c.n_shared, int(c.rope_theta),
+                     c.q_lora, c.kv_lora, c.rope_dim, c.nope_dim, c.v_dim], np.int64)
     arrs = {k: v for k, v in W.__dict__.items() if isinstance(v, np.ndarray)}
-    np.savez(path, __cfg__=meta, **arrs)
+    np.savez(path, __cfg__=meta, __cfgf__=np.array([c.rope_theta, c.attn_scale], np.float64), **arrs)
 
 
 def load_model(path: str) -> LlamaWeights:
@@ -112,8 +146,13 @@ def load_model(path: str) -> LlamaWeights:
         return load_llama2c(path)
     z = np.load(path)
     m = [int(v) for v in z["__cfg__"]]
-    cfg = LlamaConfig(*m[:7], n_experts=m[7], top_k=m[8], n_shared=m[9])
-    return LlamaWeights(cfg, {k: z[k].astype(F32) for k in z.files if k != "__cfg__"})
+    cfg = LlamaConfig(*m[:7], n_experts=m[7], top_k=m[8], n_shared=m[9],
+                      rope_theta=float(m[10]) if len(m) > 10 else 10000.0)
+    if len(m) > 15:
+        cfg.q_lora, cfg.kv_lora, cfg.rope_dim, cfg.nope_dim, cfg.v_dim = m[11:16]
+    if "__cfgf__" in z.files:
+        cfg.rope_theta, cfg.attn_scale = (float(v) for v in z["__cfgf__"][:2])
+    return LlamaWeights(cfg, {k: z[k].astype(F32) for k in z.files if not k.startswith("__cfg")})
 
 
 def upcycle(W: LlamaWeights, n_experts=8, top_k=2, noise=0.02, seed=0) -> LlamaWeights:
@@ -128,7 +167,7 @@ def upcycle(W: LlamaWeights, n_experts=8, top_k=2, noise=0.02, seed=0) -> LlamaW
                           for _ in range(n_experts)], axis=1).astype(F32)      # (L, E, ...)
     d["wr"] = (rng.standard_normal((c.n_layers, n_experts, c.dim)) / np.sqrt(c.dim)).astype(F32)
     cfg = LlamaConfig(c.dim, c.hidden_dim, c.n_layers, c.n_heads, c.n_kv_heads, c.vocab_size, c.seq_len,
-                      n_experts=n_experts, top_k=top_k)
+                      n_experts=n_experts, top_k=top_k, rope_theta=c.rope_theta)
     return LlamaWeights(cfg, d)
 
 
@@ -147,9 +186,18 @@ def topk_stable(v, k):
 # ----------------------------------------------------------------------------- tokenizer
 
 class Tokenizer:
-    """llama2.c tokenizer.bin (sentencepiece BPE export)."""
+    """llama2.c tokenizer.bin (sentencepiece BPE export). A side file <name>.json written by the
+    Hugging Face converter gives the start (bos) and end (eos) token ids; llama2.c models use 1 for both
+    (a story ends when the model emits the start token, as in run.c)."""
 
     def __init__(self, path: str, vocab_size: int):
+        import json
+        import os
+        side = os.path.splitext(path)[0] + ".json"
+        info = json.load(open(side)) if os.path.exists(side) else {}
+        eos = info.get("eos_id")
+        self.bos = int(info["bos_id"]) if info.get("bos_id") is not None else 1
+        self.eos = int(eos[0] if isinstance(eos, list) else eos) if eos is not None else 1
         raw = open(path, "rb").read()
         self.max_len = struct.unpack("i", raw[:4])[0]
         off = 4
@@ -165,26 +213,38 @@ class Tokenizer:
 
     def decode_piece(self, prev: int, tok: int) -> bytes:
         p = self.vocab[tok]
-        if prev == 1 and p.startswith(b" "):
+        if prev == self.bos and p.startswith(b" "):
             p = p[1:]
         if p.startswith(b"<0x") and p.endswith(b">") and len(p) == 6:
             return bytes([int(p[3:5], 16)])
         return p
 
     def decode(self, toks: List[int]) -> str:
-        out, prev = b"", 1
+        out, prev = b"", self.bos
         for t in toks:
             out += self.decode_piece(prev, t)
             prev = t
         return out.decode("utf-8", errors="replace")
 
     def encode(self, text: str, bos=True) -> List[int]:
-        toks = [1] if bos else []
-        if text:
+        toks = [self.bos] if bos else []
+        if text and b" " in self.lookup:
             toks.append(self.lookup[b" "])            # dummy prefix, as run.c
-        for ch in text.encode("utf-8"):
-            b = bytes([ch])
-            toks.append(self.lookup[b] if b in self.lookup else ch + 3)
+        byte_fallback = all(self.vocab[b + 3] == f"<0x{b:02X}>".encode() for b in (0, 255)) \
+            if len(self.vocab) > 258 else False
+        for chu in text:                              # whole UTF-8 character first, then its bytes (run.c)
+            cb = chu.encode("utf-8")
+            if cb in self.lookup:
+                toks.append(self.lookup[cb])
+                continue
+            for ch in cb:
+                b = bytes([ch])
+                if b in self.lookup:
+                    toks.append(self.lookup[b])
+                elif byte_fallback:
+                    toks.append(ch + 3)
+                else:
+                    raise ValueError(f"character {chu!r} cannot be encoded with this vocabulary")
         while True:
             best, bi = -1e10, -1
             for i in range(len(toks) - 1):
@@ -210,8 +270,11 @@ class FloatLlama:
     def __init__(self, W: LlamaWeights):
         self.W, self.c = W, W.cfg
         c = self.c
-        self.kc = np.zeros((c.n_layers, c.seq_len, c.kv_dim), F32)
-        self.vc = np.zeros((c.n_layers, c.seq_len, c.kv_dim), F32)
+        if c.mla:   # cache: normalized KV latent + rotary key, per position
+            self.kc = np.zeros((c.n_layers, c.seq_len, c.kv_lora + c.rope_dim), F32)
+        else:
+            self.kc = np.zeros((c.n_layers, c.seq_len, c.kv_dim), F32)
+            self.vc = np.zeros((c.n_layers, c.seq_len, c.kv_dim), F32)
         self.trace = None
 
     def forward(self, tok: int, pos: int) -> np.ndarray:
@@ -221,12 +284,22 @@ class FloatLlama:
         tr = self.trace
         for l in range(c.n_layers):
             xb = rmsnorm(x, W.rms_att[l])
+            if c.mla:
+                x = x + self._mla(l, xb, pos, tr)
+                xb = rmsnorm(x, W.rms_ffn[l])
+                if c.moe:
+                    x = self._moe(l, x, xb, tr)
+                else:
+                    if tr is not None:
+                        tr.setdefault(f"L{l}.xb2", []).append(xb.copy())
+                    x = x + self._ffn(l, xb, W.w1[l], W.w2[l], W.w3[l], tr)
+                continue
             q = W.wq[l] @ xb
             k = W.wk[l] @ xb
             v = W.wv[l] @ xb
             for i in range(0, c.dim, 2):
                 hd = i % hs
-                f = F32(1.0) / np.power(F32(10000.0), F32(hd) / F32(hs))
+                f = rope_freq(W, hd // 2)
                 val = F32(pos) * f
                 fc, fs = F32(np.cos(val)), F32(np.sin(val))
                 for vec in ((q, k) if i < c.kv_dim else (q,)):
@@ -273,6 +346,53 @@ class FloatLlama:
         return (W.wcls @ x).astype(F32)
 
 
+    def _rope(self, v, pos):
+        """rotate adjacent pairs of a rotary segment (MLA: rope_dim values)"""
+        v = v.copy()
+        for j in range(len(v) // 2):
+            val = F32(pos) * rope_freq(self.W, j)
+            fc, fs = F32(np.cos(val)), F32(np.sin(val))
+            v0, v1 = v[2 * j], v[2 * j + 1]
+            v[2 * j] = v0 * fc - v1 * fs
+            v[2 * j + 1] = v0 * fs + v1 * fc
+        return v
+
+    def _mla(self, l, xb, pos, tr):
+        """multi-head latent attention (DeepSeek-V2/V3), computed in the absorbed form the chip uses:
+        the cache holds c_kv = norm(W_dkv x) and the rotary key k_pe; head h scores
+        (W_uk_h^T q_nope_h) . c_kv + q_pe_h . k_pe and outputs W_uv_h (softmax @ c_kv).
+        Equal to the textbook form (k_nope_h = W_uk_h c_kv, v_h = W_uv_h c_kv) in exact arithmetic."""
+        W, c = self.W, self.c
+        H, nd, rd, vd, C = c.n_heads, c.nope_dim, c.rope_dim, c.v_dim, c.kv_lora
+        t = {}
+        if c.q_lora:
+            t["cq"] = W.wqa[l] @ xb
+            t["cqn"] = src = rmsnorm(t["cq"], W.q_norm[l])
+        else:
+            src = xb
+        q = (W.wqb[l] @ src).reshape(H, nd + rd)
+        kva = W.wkva[l] @ xb
+        t["kvc"] = kva[:C].copy()
+        ckv = rmsnorm(kva[:C], W.kv_norm[l])
+        kpe = self._rope(kva[C:], pos)
+        self.kc[l, pos, :C], self.kc[l, pos, C:] = ckv, kpe
+        wkvb = W.wkvb[l].reshape(H, nd + vd, C)
+        K = self.kc[l, :pos + 1]
+        qc, qpe, vo = np.zeros((H, C), F32), np.zeros((H, rd), F32), np.zeros((H, vd), F32)
+        for h in range(H):
+            qc[h] = wkvb[h, :nd].T @ q[h, :nd]
+            qpe[h] = self._rope(q[h, nd:], pos)
+            sc = (K[:, :C] @ qc[h] + K[:, C:] @ qpe[h]) * F32(c.mla_scale)
+            sc = np.exp(sc - sc.max())
+            sc = sc / sc.sum()
+            vo[h] = wkvb[h, nd:] @ (sc @ K[:, :C])
+        if tr is not None:
+            t.update(xb=xb, qn=q[:, :nd].reshape(-1), qc=qc.reshape(-1), qpe=qpe.reshape(-1), ckv=ckv, kpe=kpe,
+                     vo=vo.reshape(-1))
+            for k_, v_ in t.items():
+                tr.setdefault(f"L{l}.{k_}", []).append(np.array(v_, F32).copy())
+        return (W.wo[l] @ vo.reshape(-1)).astype(F32)
+
     def _ffn(self, l, xb, w1, w2, w3, tr):
         h1 = w1 @ xb
         h3 = w3 @ xb
@@ -302,8 +422,8 @@ class FloatLlama:
         return x.astype(F32)
 
 
-def generate(model, prompt_toks: List[int], steps: int) -> List[int]:
-    """Greedy generation exactly like run.c (-t 0): stops at BOS (token 1)."""
+def generate(model, prompt_toks: List[int], steps: int, stop: int = 1) -> List[int]:
+    """Greedy generation exactly like run.c (-t 0): stops at token `stop` (llama2.c: BOS = 1)."""
     toks = list(prompt_toks)
     tok, out = toks[0], []
     for pos in range(steps):
@@ -312,7 +432,7 @@ def generate(model, prompt_toks: List[int], steps: int) -> List[int]:
             nxt = toks[pos + 1]
         else:
             nxt = int(np.argmax(logits))
-        if nxt == 1:
+        if nxt == stop:
             break
         out.append(nxt)
         tok = nxt

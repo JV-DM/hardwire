@@ -58,10 +58,10 @@ hardwire plan kimi-k2 --node n3 --wbits 2 --wafer   # the whole 1T model on one 
 ```
 
 Example result for Kimi K2 (1.03T parameters) on 3 nm with ternary weights: **32 chips**
-of up to about 615 mm² each, 19,400 mm² of silicon in total, about 1,350 tokens/s for one
-user and up to 31,000 tokens/s across many users. With `--wafer` the same model fits on
-**one 300 mm wafer** (36 of its 64 fields), at about 1,640 tokens/s for one user and an
-estimated 180–270 W. These figures are estimates; see
+of up to about 615 mm² each, 19,300 mm² of silicon in total, about 1,100 tokens/s for one
+user and up to 25,000 tokens/s across many users. With `--wafer` the same model fits on
+**one 300 mm wafer** (36 of its 64 fields), at about 1,300 tokens/s for one user and an
+estimated 180–250 W. These figures are estimates; see
 [docs/planning.md](docs/planning.md) for what is measured and what is assumed.
 
 **2. Build a chip package for a small LLM** (minutes)
@@ -92,6 +92,7 @@ Tapeout project: see [docs/small-networks.md](docs/small-networks.md).
 | [Getting started](docs/getting-started.md) | installing the tools, getting models, first build |
 | [How it works](docs/concepts.md) | the ideas in plain language: hardwired weights, the engine, ROM, KV cache, multi-chip |
 | [Building an LLM chip](docs/llm-chip.md) | `hardwire chip` and `hardwire run`: options, outputs, verification |
+| [Hugging Face models](docs/models.md) | `hardwire convert`: Llama, Mistral, Mixtral, DeepSeek latent attention; what is refused and why |
 | [Planning big models](docs/planning.md) | `hardwire plan`: multi-chip systems, process nodes, assumptions |
 | [Mask ROM](docs/mask-rom.md) | how the weights become layout, and how it is checked |
 | [From package to silicon](docs/tapeout.md) | the remaining tape-out steps, shuttles, costs |

@@ -14,8 +14,7 @@ left after its weights and KV cache, then reports dies, area, speed and link tra
 
 Cycle model: the same instruction-level model as `planner.cycles_per_token`, exact for the
 generated engine on dense and mixture-of-experts Llama layers (tested against RTL simulation);
-latent attention (MLA) uses the same per-operation costs and is an estimate until the engine
-supports it. Areas: IHP SG13G2 130 nm values are measured (see results/); other nodes are scaled
+multi-head latent attention (MLA) included. Areas: IHP SG13G2 130 nm values are measured (see results/); other nodes are scaled
 estimates with the assumptions written in NODES.
 """
 from __future__ import annotations
@@ -161,11 +160,14 @@ def from_hf_config(path_or_dict, seq_len=None) -> Shape:
 
 def from_llama2c(path, seq_len=None) -> Shape:
     """llama2.c .bin or hardwire .npz (dense or mixture of experts)"""
+    import numpy as np
     from .model import load_model
-    c = load_model(path).cfg
+    W = load_model(path)
+    c = W.cfg
     return Shape(os.path.basename(path), c.dim, c.n_layers, c.n_heads, c.n_kv_heads, c.hidden_dim, c.vocab_size,
-                 seq_len or c.seq_len, n_experts=c.n_experts, top_k=c.top_k, n_shared=c.n_shared,
-                 expert_dim=c.hidden_dim if c.n_experts else 0)
+                 seq_len or c.seq_len, tied=bool(np.array_equal(W.wcls, W.tok_emb)), n_experts=c.n_experts, top_k=c.top_k, n_shared=c.n_shared,
+                 expert_dim=c.hidden_dim if c.n_experts else 0, q_lora=c.q_lora, kv_lora=c.kv_lora,
+                 rope_dim=c.rope_dim, nope_dim=c.nope_dim, v_dim=c.v_dim)
 
 
 def load_shape(spec: str, seq_len=None) -> Shape:
@@ -198,19 +200,19 @@ class Block:
 def _attn_ops(s: Shape, l: int):
     d, H, hd = s.dim, s.n_heads, s.hd
     if s.mla:
-        qd = H * (s.nope_dim + s.rope_dim)
+        # as the engine runs it (absorbed decode form): latent norms, per-head W_uk^T / q-rope / W_uv
+        # matvecs, one shared key head of kv_lora + rope_dim values whose first kv_lora values are the values
+        nd, rd, vd, C = s.nope_dim, s.rope_dim, s.v_dim, s.kv_lora
+        src = s.q_lora or d
         ops, w = [("norm", d, 0)], 0
         if s.q_lora:
-            ops += [("mv", s.q_lora, d), ("norm", s.q_lora, 0), ("mv", qd, s.q_lora)]
-            w += s.q_lora * d + qd * s.q_lora
-        else:
-            ops += [("mv", qd, d)]
-            w += qd * d
-        kva = s.kv_lora + s.rope_dim
-        kvb = H * (s.nope_dim + s.v_dim)
-        ops += [("mv", kva, d), ("norm", s.kv_lora, 0), ("mv", kvb, s.kv_lora), ("vec", H * s.rope_dim, 0),
-                ("kv", kva, 0), ("attn", H, s.kv_lora + s.rope_dim, s.kv_lora), ("mv", d, H * s.v_dim)]
-        w += kva * d + kvb * s.kv_lora + d * H * s.v_dim
+            ops += [("mv", s.q_lora, d), ("norm", s.q_lora, 0)]
+            w += s.q_lora * d
+        ops += [("mv", H * nd, src)] + [("mv", rd, src)] * H + [("mv", C, nd)] * H
+        ops += [("mv", C + rd, d), ("norm", C, 0)] + [("vec", rd, 0)] * (H + 1)
+        ops += [("kv", C + rd, 0), ("attn", H, C + rd, C + rd)] + [("mv", vd, C)] * H + [("mv", d, H * vd)]
+        kva = C + rd
+        w += H * (nd + rd) * src + kva * d + H * (nd + vd) * C + d * H * vd
         return Block(f"L{l}.attn", l, w, ops, kv_values=kva)
     kv = s.n_kv_heads * hd
     ops = [("norm", d, 0), ("mv", H * hd, d), ("mv", kv, d), ("mv", kv, d), ("vec", H * hd, 0), ("vec", kv, 0),
@@ -633,10 +635,7 @@ def plan(shape: Shape, node="n5", wbits=4, head_bits=8, kv_bits=12, users=1, max
         notes.append(f"KV cache sized for {users} concurrent users ({users}x context storage)")
     if not N["measured"]:
         notes.append(f"{N['label']}: densities and clock are estimates (see NODES in multichip.py)")
-    if shape.mla:
-        notes.append("latent-attention (MLA) cycle counts are estimates: the generated engine implements "
-                     "standard (grouped-query) attention; its mixture-of-experts routing is exact")
-    elif shape.n_experts and len(dies) > 1:
+    if shape.n_experts and len(dies) > 1:
         notes.append("mixture-of-experts layers split across dies assume balanced routing; on one die the "
                      "cycle model is exact for the generated engine")
     return Plan(shape.name, node, link, wbits, head_bits, kv_bits, shape.seq_len, users, max_die_mm2,

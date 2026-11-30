@@ -17,7 +17,9 @@ from .intmodel import IntLlama
 P_LANES = 8
 
 OP = dict(EMBED=1, NORM=2, MATVEC=3, ROPE=4, KVSTORE=5, ATTN=6, SILU=7, END=8, ROUTE=9)
-MODE = dict(ACT=0, RESADD=1, LOGITS=2, GRES=3)
+MODE = dict(ACT=0, RESADD=1, LOGITS=2, GRES=3, ASRC=1)
+# NORM with mode ASRC normalizes the activation vector at a (length n) instead of the residual:
+# 1/n is M (Q16), eps is w (latent norms of multi-head latent attention)
 # MATVEC with l = j + 1 reads expert sel[j]: weights at w + sel[j] * c * cw, requant at rq + sel[j] * c
 # (c = row groups per expert matrix). GRES adds the result to the residual scaled by gate j.
 
@@ -60,10 +62,17 @@ def compile_llm(q: IntLlama, nb: int = 1, ap: int = 1, wpc: int = 1, ppc: int = 
     ppc: past positions per cycle in attention (KV cache banked by position);
     rr: activation rows (8 values each) per cycle: lanes per bank and vector width = 8 * rr."""
     c, p = q.c, q.p
-    assert c.head_size % P_LANES == 0, "head size must be a multiple of 8"
+    mla = c.mla
+    # attention as the engine sees it. MLA: one shared key/value head of kv_lora + rope_dim values
+    HSK = c.kv_lora + c.rope_dim if mla else c.head_size
+    KVD = HSK if mla else c.kv_dim
+    if mla:
+        for nm in ("kv_lora", "rope_dim", "nope_dim", "v_dim") + (("q_lora",) if c.q_lora else ()):
+            assert getattr(c, nm) % P_LANES == 0, f"{nm} must be a multiple of 8"
+    assert HSK % P_LANES == 0, "head size must be a multiple of 8"
     assert c.n_heads % ap == 0, "heads in parallel must divide the number of heads"
-    assert c.kv_dim % P_LANES == 0
-    assert (c.head_size // P_LANES) % wpc == 0, "words per cycle must divide head_size / 8"
+    assert KVD % P_LANES == 0
+    assert (HSK // P_LANES) % wpc == 0, "words per cycle must divide head_size / 8"
     assert c.seq_len % ppc == 0, "positions per cycle must divide the context length"
     AB = p.AB
     # transformer weights are packed in WBL-bit lanes (ternary: 2, int3/int4: 4, else 8);
@@ -110,18 +119,33 @@ def compile_llm(q: IntLlama, nb: int = 1, ap: int = 1, wpc: int = 1, ppc: int = 
         return b
 
     # activation scratch layout (element addresses)
-    dim, kv, hid = c.dim, c.kv_dim, c.hidden_dim
+    dim, kv, hid = c.dim, KVD, c.hidden_dim
     hidp = -(-hid // P_LANES) * P_LANES
     lay = {}
     a = 0
-    for name, size in (("xb", dim), ("q", dim), ("k", kv), ("v", kv), ("att", dim), ("xb2", dim),
-                       ("h1", hidp), ("h3", hidp), ("hb", hidp), ("xf", dim)):
+    if mla:
+        H = c.n_heads
+        regions = (("xb", dim), ("cq", c.q_lora), ("qn", H * c.nope_dim), ("q", H * HSK), ("k", HSK),
+                   ("att", H * HSK), ("vo", H * c.v_dim), ("xb2", dim), ("h1", hidp), ("h3", hidp), ("hb", hidp),
+                   ("xf", dim))
+    else:
+        regions = (("xb", dim), ("q", dim), ("k", kv), ("v", kv), ("att", dim), ("xb2", dim),
+                   ("h1", hidp), ("h3", hidp), ("hb", hidp), ("xf", dim))
+    for name, size in regions:
         lay[name] = a
         a += -(-size // P_LANES) * P_LANES
+    if mla:
+        lay["v"] = lay["k"]                       # values are read from the keys
     n_act = a
 
-    # classifier / embedding (shared int8 rows)
+    # classifier / embedding (int8 rows; one shared table when the model ties them)
     wcls_base, wcls_rq, wcls_cw = add_matrix(q.WCLS, q.ML, np.zeros(len(q.ML), np.int64), rom=crom, lb=8)
+    tied = np.array_equal(q.EMB, q.WCLS)
+    emb_base = wcls_base
+    if not tied:              # separate embedding table, same layout (row r: group r // nb, bank r % nb)
+        emb_base = len(crom)
+        add_matrix(q.EMB, q.ME, q.SE, rom=crom, lb=8)
+        del rq[-(-len(q.ME) // nb):]                     # the embedding's requant words follow below
     emb_rq = len(rq)
     V = len(q.ME)
     for g in range(-(-V // nb)):
@@ -136,24 +160,61 @@ def compile_llm(q: IntLlama, nb: int = 1, ap: int = 1, wpc: int = 1, ppc: int = 
         prog.append(pack(**kw))
         txt.append(t)
 
-    emit("EMBED", op=OP["EMBED"], w=wcls_base, rq=emb_rq, n=dim, cw=wcls_cw)
+    emit("EMBED", op=OP["EMBED"], w=emb_base, rq=emb_rq, n=dim, cw=wcls_cw)
+    def mv(t, m, a, b, mode="ACT"):
+        wb, rb, cw = add_matrix(m["W"], m["M"], m["S"])
+        emit(t, op=OP["MATVEC"], a=a, b=b, w=wb, rq=rb, n=m["W"].shape[0], cw=cw, mode=MODE[mode])
+
+    def act_norm(t, n, a, length):
+        emit(t, op=OP["NORM"], a=a, b=a, c=add_norm(n), n=length, S=n["SC"], M=n["DM"], w=n["EPS"],
+             mode=MODE["ASRC"])
+
+    def mla_attention(l, L):
+        H, nd, rd, vd, C = c.n_heads, c.nope_dim, c.rope_dim, c.v_dim, c.kv_lora
+        src = lay["xb"]
+        if c.q_lora:
+            mv(f"L{l} MATVEC wq_a", L["wqa"], lay["xb"], lay["cq"])
+            act_norm(f"L{l} NORM q latent", L["nq"], lay["cq"], c.q_lora)
+            src = lay["cq"]
+        mv(f"L{l} MATVEC wq_nope", L["wqn"], src, lay["qn"])
+        for h in range(H):
+            mv(f"L{l} MATVEC wq_rope h{h}", L["wqpe"][h], src, lay["q"] + h * HSK + C)
+        for h in range(H):
+            mv(f"L{l} MATVEC w_uk^T h{h}", L["wuk"][h], lay["qn"] + h * nd, lay["q"] + h * HSK)
+        mv(f"L{l} MATVEC wkv_a", L["wkva"], lay["xb"], lay["k"])
+        act_norm(f"L{l} NORM kv latent", L["nkv"], lay["k"], C)
+        for h in range(H):
+            emit(f"L{l} ROPE q h{h}", op=OP["ROPE"], a=lay["q"] + h * HSK + C, n=rd)
+        emit(f"L{l} ROPE k", op=OP["ROPE"], a=lay["k"] + C, n=rd)
+        emit(f"L{l} KVSTORE latent", op=OP["KVSTORE"], a=lay["k"], c=lay["k"], l=l)
+        emit(f"L{l} ATTN (latent)", op=OP["ATTN"], a=lay["q"], b=lay["att"], l=l, M=L["MA"], S=L["SA"])
+        for h in range(H):
+            mv(f"L{l} MATVEC w_uv h{h}", L["wuv"][h], lay["att"] + h * HSK, lay["vo"] + h * vd)
+        mv(f"L{l} MATVEC wo +=", L["wo"], lay["vo"], 0, "RESADD")
+
     for l, L in enumerate(q.layers):
         mats = {k: add_matrix(L[k]["W"], L[k]["M"], L[k]["S"]) for k in ("wq", "wk", "wv", "wo", "w1", "w3", "w2")
-                if k in L}
-        n1, n2 = add_norm(L["n1"]), add_norm(L["n2"])
+                if k in L and not (mla and k == "wo")}
+        n1 = add_norm(L["n1"])
+        if mla:
+            emit(f"L{l} NORM att", op=OP["NORM"], b=lay["xb"], c=n1, n=dim, S=L["n1"]["SC"])
+            mla_attention(l, L)
+        n2 = add_norm(L["n2"])
         sb = len(silu)
         silu.extend(int(v) & 0xFFFF for v in L["SILU"])
-        emit(f"L{l} NORM att", op=OP["NORM"], b=lay["xb"], c=n1, n=dim, S=L["n1"]["SC"])
-        for nm, dst, mode in (("wq", "q", "ACT"), ("wk", "k", "ACT"), ("wv", "v", "ACT")):
-            wb, rb, cw = mats[nm]
-            emit(f"L{l} MATVEC {nm}", op=OP["MATVEC"], a=lay["xb"], b=lay[dst], w=wb, rq=rb,
-                 n=getattr(L[nm]["W"], "shape")[0], cw=cw, mode=MODE[mode])
-        emit(f"L{l} ROPE q", op=OP["ROPE"], a=lay["q"], n=dim)
-        emit(f"L{l} ROPE k", op=OP["ROPE"], a=lay["k"], n=kv)
-        emit(f"L{l} KVSTORE", op=OP["KVSTORE"], a=lay["k"], c=lay["v"], l=l)
-        emit(f"L{l} ATTN", op=OP["ATTN"], a=lay["q"], b=lay["att"], l=l, M=L["MA"], S=L["SA"])
-        wb, rb, cw = mats["wo"]
-        emit(f"L{l} MATVEC wo +=", op=OP["MATVEC"], a=lay["att"], w=wb, rq=rb, n=dim, cw=cw, mode=MODE["RESADD"])
+        if not mla:
+            emit(f"L{l} NORM att", op=OP["NORM"], b=lay["xb"], c=n1, n=dim, S=L["n1"]["SC"])
+            for nm, dst, mode in (("wq", "q", "ACT"), ("wk", "k", "ACT"), ("wv", "v", "ACT")):
+                wb, rb, cw = mats[nm]
+                emit(f"L{l} MATVEC {nm}", op=OP["MATVEC"], a=lay["xb"], b=lay[dst], w=wb, rq=rb,
+                     n=getattr(L[nm]["W"], "shape")[0], cw=cw, mode=MODE[mode])
+            emit(f"L{l} ROPE q", op=OP["ROPE"], a=lay["q"], n=dim)
+            emit(f"L{l} ROPE k", op=OP["ROPE"], a=lay["k"], n=kv)
+            emit(f"L{l} KVSTORE", op=OP["KVSTORE"], a=lay["k"], c=lay["v"], l=l)
+            emit(f"L{l} ATTN", op=OP["ATTN"], a=lay["q"], b=lay["att"], l=l, M=L["MA"], S=L["SA"])
+            wb, rb, cw = mats["wo"]
+            emit(f"L{l} MATVEC wo +=", op=OP["MATVEC"], a=lay["att"], w=wb, rq=rb, n=dim, cw=cw,
+                 mode=MODE["RESADD"])
         emit(f"L{l} NORM ffn", op=OP["NORM"], b=lay["xb2"], c=n2, n=dim, S=L["n2"]["SC"])
 
         def ffn(tag, E, slot=0, gated=False, bases=None):
@@ -196,14 +257,14 @@ def compile_llm(q: IntLlama, nb: int = 1, ap: int = 1, wpc: int = 1, ppc: int = 
          cw=wcls_cw, mode=MODE["LOGITS"])
     emit("END", op=OP["END"])
 
-    hs = c.head_size
+    hs = HSK
     params = dict(AB=AB, XW=p.XW, FX=p.FX, RL=p.RL, MANT=p.MANT, NT=p.NT, ROPE_F=p.ROPE_F, UF=p.UF,
                   EXPF=p.EXPF, RECF=p.RECF, DIM=dim, KVD=kv, HID=hid, NL=c.n_layers, NH=c.n_heads,
-                  NKVH=c.n_kv_heads, KVMUL=c.kv_mul, HS=hs, SEQ=c.seq_len, VOCAB=c.vocab_size,
+                  NKVH=1 if mla else c.n_kv_heads, KVMUL=c.n_heads if mla else c.kv_mul, HS=hs, SEQ=c.seq_len, VOCAB=c.vocab_size,
                   DIVM=q.DIVM, DIVS=q.DIVS, EPS=q.EPS, SLSH=q.SLSH, AOFF=q.AOFF, N_ACT=n_act,
                   N_PROG=len(prog), N_W=len(wrom), N_RQ=len(rq), N_NC=(-(-len(nc) // 8) + rr) * 8, N_SILU=len(silu),
                   IW=IW, lay=lay, NB=nb, AP=ap, HW=hs // P_LANES, NPASS=c.n_heads // ap, KSL=kv // P_LANES, WPC=wpc, PPC=ppc, WBL=WBL, N_C=len(crom), R=rr,
-                  NE=max(c.n_experts, 1), TOPK=max(c.top_k, 1), GF=p.GF)
+                  NE=max(c.n_experts, 1), TOPK=max(c.top_k, 1), GF=p.GF, RHS=q.RHS, VFK=int(mla))
     rsq = [int(v) for v in q.RSQ]
     exp2 = [int(v) for v in q.EXP2]
     cos = [int(v) & 0xFFFF for v in q.COS.reshape(-1)]
@@ -211,7 +272,7 @@ def compile_llm(q: IntLlama, nb: int = 1, ap: int = 1, wpc: int = 1, ppc: int = 
     stats = dict(weight_rom_bits=(len(wrom) * 8 * WBL + len(crom) * 64) * nb * rr, rq_rom_bits=len(rq) * 24 * nb, nc_bits=len(nc) * 16,
                  silu_bits=len(silu) * 16, rsq_bits=len(rsq) * 25, exp_bits=len(exp2) * 16,
                  rope_bits=2 * len(cos) * 16, prog_bits=len(prog) * IW,
-                 kv_cache_bits=2 * c.n_layers * c.seq_len * kv * AB, act_bits=n_act * AB,
+                 kv_cache_bits=(1 if mla else 2) * c.n_layers * c.seq_len * kv * AB, act_bits=n_act * AB,
                  residual_bits=dim * p.XW, score_buf_bits=c.seq_len * 32)
     return Images(params, prog, txt, wrom, rq, nc, silu, rsq, exp2, cos, sin, stats, crom)
 

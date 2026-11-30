@@ -72,14 +72,14 @@ def _choose_config(cfg, wbits, target_tps, max_area_mm2, clock_mhz, objective="e
 
 
 def _sweep_moe(shape, wbits, clock_mhz):
-    """engine sizes for a mixture-of-experts model, with the planner's exact per-die cycle model"""
+    """engine sizes for a mixture-of-experts / latent-attention / untied model, with the planner's exact per-die cycle model"""
     from . import multichip as M
     ops = [o for b in M.blocks(shape) for o in b.ops]
     lane = 2 if wbits <= 2 else 4 if wbits <= 4 else 8
     rom_bits = sum(b.weights * (8 if b.head else lane) for b in M.blocks(shape))
     kv_bits = sum(b.kv_values for b in M.blocks(shape)) * shape.seq_len * 12
     mem = rom_bits * P.AREA["rom_um2_per_bit"] + kv_bits * P.AREA["sram_um2_per_bit"]
-    hw = shape.hd // 8
+    hw = (shape.kv_lora + shape.rope_dim if shape.mla else shape.hd) // 8     # words per attention head
     pts = range(0, shape.seq_len, max(1, shape.seq_len // 64))
     rows = []
     for nb in [2 ** k for k in range(0, 12)]:
@@ -164,10 +164,14 @@ def main(argv=None):
     # 1. plan
     from .model import load_model
     from . import multichip as M
-    cfg = load_model(a.model).cfg
+    Wm = load_model(a.model)
+    cfg = Wm.cfg
     if a.context:
         cfg.seq_len = min(a.context, cfg.seq_len)
-    shape = M.load_shape(a.model, cfg.seq_len) if cfg.moe else None
+    # the planner's per-op model covers experts, latent attention and a separate classifier table
+    exact_ops = cfg.moe or cfg.mla or not np.array_equal(Wm.wcls, Wm.tok_emb)
+    shape = M.load_shape(a.model, cfg.seq_len) if exact_ops else None
+    del Wm
     if a.banks is None or a.heads is None:
         r = _choose_config(cfg, a.wbits, a.target_tps, a.max_area, a.clock_mhz, a.objective, shape)
         nb, hp, wpc, ppc, rr = r["banks"], r["heads"], r["wpc"], r["ppc"], r["rows"]
@@ -190,6 +194,8 @@ def main(argv=None):
         cycles_at = lambda pos: M.die_cycles(ops, cfgd, pos)
     rep["plan"] = dict(banks=nb, heads=hp, wpc=wpc, ppc=ppc, rows=rr, wbits=a.wbits, context=cfg.seq_len,
                        experts=cfg.n_experts, top_k=cfg.top_k, shared_experts=cfg.n_shared,
+                       latent_attention=dict(q_lora=cfg.q_lora, kv_lora=cfg.kv_lora, rope_dim=cfg.rope_dim)
+                       if cfg.mla else None,
                        clock_mhz=a.clock_mhz, mean_cycles_per_token=cyc, tokens_per_s=a.clock_mhz * 1e6 / cyc,
                        area_mm2={k: v / 1e6 for k, v in est.items()})
     if est["total"] / 1e6 > 800:
@@ -204,10 +210,10 @@ def main(argv=None):
                           parameters=W.n_params())
 
     # 3. verify (with the generated mask-ROM banks)
-    prompt = T.encode(a.prompt) if a.prompt else [1]
+    prompt = T.encode(a.prompt) if a.prompt else [T.bos]
     _log(f"verify: simulating {a.steps} tokens on the RTL with the mask-ROM banks")
-    gold = golden_run(q, prompt, a.steps)
-    chip, dt = simulate(os.path.join(out, "rtl"), im, prompt, a.steps, mask_rom=True)
+    gold = golden_run(q, prompt, a.steps, stop=T.eos)
+    chip, dt = simulate(os.path.join(out, "rtl"), im, prompt, a.steps, mask_rom=True, stop=T.eos)
     mism = sum(1 for g_, c in zip(gold, chip) if g_ != c[:3]) + abs(len(gold) - len(chip))
     cycles = [c[3] for c in chip]
     pred = [cycles_at(c[0]) for c in chip]

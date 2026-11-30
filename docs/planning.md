@@ -43,10 +43,9 @@ hardwire plan kimi-k2 --node n3 --wbits 2 --context 4096 --users 16
 | | |
 |---|---|
 | Dies | 34 |
-| Total silicon | 20,445 mm² (largest die 615 mm²) |
-| Area split | weights ROM 18,602 mm² · KV cache 1,105 mm² · logic 465 mm² · I/O 272 mm² |
-| Speed, one user | 1,342 tokens/s |
-| Total with 16 users | about 21,500 tokens/s (ceiling about 31,500 when every die is busy) |
+| Total silicon | 20,378 mm² (largest die 614 mm²) |
+| Speed, one user | 1,096 tokens/s |
+| Total with 16 users | about 17,500 tokens/s (ceiling about 25,000 when every die is busy) |
 
 The same model with int4 weights on 5 nm needs 77 dies; Llama-3.1-8B on 7 nm needs 2.
 
@@ -65,8 +64,8 @@ wafer-scale processors this way with TSMC. Links become nearly free: about 2 ns 
 | result for Kimi K2, ternary, 3 nm | |
 |---|---|
 | Regions | 36 of the 64 fields that fit on a 300 mm wafer |
-| Speed | about 1,640 tokens/s for one user (1,350 as 32 separate chips on boards) |
-| Power (estimate) | about 180 W for one user, about 270 W with every region busy |
+| Speed | about 1,300 tokens/s for one user (1,100 as 32 separate chips on boards) |
+| Power (estimate) | about 180 W for one user, about 250 W with every region busy |
 | Expected defects | about 22 per wafer, almost all repaired |
 | Estimated good wafers | about 78% |
 
@@ -118,7 +117,7 @@ result as ±3×.
 |---|---|
 | Cycles per token on each die | the engine's exact cycle model. It matches RTL simulation cycle for cycle on dense Llama layers, and `tests/test_multichip.py` checks this on 5,184 configurations |
 | Mixture-of-experts cycles | exact for the generated engine on one die (tested against RTL simulation); expert groups split across dies assume balanced routing |
-| Latent attention (MLA) cycles | the same per-operation costs, but the engine does not implement MLA yet: **estimate** |
+| Latent attention (MLA) cycles | exact for the generated engine on one die (tested against RTL simulation, `tests/test_mla_chip.py`) |
 | 130 nm areas | measured: mask-ROM generator (0.56 µm²/bit), IHP SRAM macro (3.75 µm²/bit), synthesized engine units |
 | 28 / 7 / 5 / 3 nm areas and clocks | **estimates**, written out in `NODES` in `hardwire/llm/multichip.py` |
 | Expert routing | assumed balanced (each expert die gets its share of the active experts) |

@@ -50,7 +50,7 @@ module tb;
       if (pos < @PLEN@ - 1) cur = prompt[pos + 1];
       else begin
         cur = tok_out;
-        if (tok_out == 1) pos = @STEPS@;    // BOS ends the story, like run.c
+        if (tok_out == @STOP@) pos = @STEPS@;    // end token (llama2.c: BOS) ends the story, like run.c
       end
     end
     $fclose(f);
@@ -66,9 +66,8 @@ def build(model_bin, tok_bin, out, params=Params(), nb=1, ap=1, wpc=1, ppc=1, rr
     if context:                       # a shorter KV cache: the chip serves at most `context` tokens
         W.cfg.seq_len = min(context, W.cfg.seq_len)
     T = Tokenizer(tok_bin, W.cfg.vocab_size)
-    calib = [[1], T.encode("Tom and"), T.encode("The dog")]
+    calib = [[T.bos], T.encode("Tom and"), T.encode("The dog")]
     q = IntLlama(W, calib, params)
-    assert np.array_equal(q.EMB, q.WCLS), "engine assumes shared embedding/classifier weights"
     im = compile_llm(q, nb=nb, ap=ap, wpc=wpc, ppc=ppc, rr=rr)
     os.makedirs(out, exist_ok=True)
     write_images(im, out)
@@ -76,7 +75,7 @@ def build(model_bin, tok_bin, out, params=Params(), nb=1, ap=1, wpc=1, ppc=1, rr
     return W, T, q, im
 
 
-def golden_run(q, prompt, steps):
+def golden_run(q, prompt, steps, stop=1):
     """Same loop as the testbench: returns (pos, argmax, best logit)."""
     q.reset()
     rows, cur = [], prompt[0]
@@ -88,12 +87,12 @@ def golden_run(q, prompt, steps):
             cur = prompt[pos + 1]
         else:
             cur = a
-            if a == 1:
+            if a == stop:
                 break
     return rows
 
 
-def simulate(out, im, prompt, steps, sim="verilator", timeout=6 * 3600, mask_rom=False):
+def simulate(out, im, prompt, steps, sim="verilator", timeout=6 * 3600, mask_rom=False, stop=1):
     """mask_rom=True replaces the behavioural weight ROMs by the generated mask-ROM banks
     (switch-level array models + their decode/precharge/sampling periphery)."""
     extra, defs = [], []
@@ -104,7 +103,7 @@ def simulate(out, im, prompt, steps, sim="verilator", timeout=6 * 3600, mask_rom
         defs = ["-DMASK_ROM"]
     tokw = max(1, (im.params["VOCAB"] - 1).bit_length())
     posw = max(1, (im.params["SEQ"] - 1).bit_length())
-    tb = TB.replace("@TOKW@", str(tokw)).replace("@POSW@", str(posw)).replace("@PLEN@", str(len(prompt))) \
+    tb = TB.replace("@TOKW@", str(tokw)).replace("@POSW@", str(posw)).replace("@PLEN@", str(len(prompt))).replace("@STOP@", str(stop)) \
         .replace("@STEPS@", str(steps))
     open(os.path.join(out, "tb_llm.v"), "w").write(tb)
     with open(os.path.join(out, "prompt.hex"), "w") as f:
@@ -150,17 +149,17 @@ def main(argv=None):
     ap.add_argument("--mask-rom", action="store_true", help="simulate with the generated mask-ROM banks")
     args = ap.parse_args(argv)
     W, T, q, im = build(args.model, args.tokenizer, args.out, Params(WB=args.wbits), nb=args.banks, ap=args.heads, wpc=args.wpc, ppc=args.ppc, rr=args.rows)
-    prompt = T.encode(args.prompt) if args.prompt else [1]
+    prompt = T.encode(args.prompt) if args.prompt else [T.bos]
     print(f"[hardwire-llm] banks={args.banks} heads-in-parallel={args.heads}")
     print(f"[hardwire-llm] {W.n_params()} parameters, program {len(im.prog)} instructions, "
           f"weight ROM {im.stats['weight_rom_bits'] / 1e6:.2f} Mbit")
-    gold = golden_run(q, prompt, args.steps)
-    chip, dt = simulate(args.out, im, prompt, args.steps, args.sim, mask_rom=args.mask_rom)
+    gold = golden_run(q, prompt, args.steps, stop=T.eos)
+    chip, dt = simulate(args.out, im, prompt, args.steps, args.sim, mask_rom=args.mask_rom, stop=T.eos)
     mism = [(g, c) for g, c in zip(gold, chip) if g != c[:3]]
     n = min(len(gold), len(chip))
     gen = [c[1] for c in chip]
     text = T.decode(prompt[1:] + gen[len(prompt) - 1:]) if len(prompt) > 1 else T.decode(gen)
-    fl = generate(FloatLlama(W), prompt, args.steps)
+    fl = generate(FloatLlama(W), prompt, args.steps, stop=T.eos)
     cycles = [c[3] for c in chip]
     res = dict(tokens=len(chip), golden_tokens=len(gold), mismatches=len(mism) + abs(len(gold) - len(chip)),
                first_mismatch=mism[0] if mism else None, sim_seconds=round(dt, 1),

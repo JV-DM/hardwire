@@ -27,7 +27,7 @@ from typing import Dict, List
 
 import numpy as np
 
-from .model import FloatLlama, LlamaWeights, generate
+from .model import rope_freq, FloatLlama, LlamaWeights, generate
 
 I64 = np.int64
 
@@ -90,9 +90,9 @@ class IntLlama:
         self.RSQ = np.array([0] + [int(round((1 << P.RL) / np.sqrt(m))) for m in range(1, 1 << P.MANT)], I64)
         self.EXP2 = np.array([int(round((1 << P.EXPF) * 2.0 ** (-f / (1 << P.UF)))) for f in range(1 << P.UF)], I64)
         hs = c.head_size
+        self.RHS = c.rope_dim if c.mla else hs          # rotary segment length
         pos = np.arange(c.seq_len)[:, None]
-        j = np.arange(hs // 2)[None, :]
-        freq = 1.0 / np.power(10000.0, (2 * j) / hs)
+        freq = np.array([float(rope_freq(W, j)) for j in range(self.RHS // 2)])[None, :]
         ang = pos * freq
         self.COS = np.round(np.cos(ang) * (1 << P.ROPE_F)).astype(I64)    # (seq, hs/2)
         self.SIN = np.round(np.sin(ang) * (1 << P.ROPE_F)).astype(I64)
@@ -106,17 +106,22 @@ class IntLlama:
 
         def qmat(Wf, s_in, s_out, kind):
             Wq, sw = qrow(Wf, qmax)
-            ms = [_mq(s_in * sw[r] / s_out, P.MBITS) for r in range(len(sw))]
+            so = np.broadcast_to(np.asarray(s_out, np.float64), sw.shape)    # per-row output scales allowed
+            ms = [_mq(s_in * sw[r] / so[r], P.MBITS) for r in range(len(sw))]
             return dict(W=Wq, M=np.array([m for m, _ in ms], I64), S=np.array([s for _, s in ms], I64), kind=kind)
+        self._qmat = qmat
 
         for l in range(c.n_layers):
             L = {}
+            if c.mla:
+                self._mla_weights(l, L)
             ffn = [("w1", S[f"L{l}.xb2"], S[f"L{l}.h1"], "act"), ("w3", S[f"L{l}.xb2"], S[f"L{l}.h3"], "act"),
                    ("w2", S[f"L{l}.hb"], 2.0 ** -P.FX, "res")]
-            for name, s_in, s_out, kind in (("wq", S[f"L{l}.xb"], S[f"L{l}.q"], "act"),
-                                            ("wk", S[f"L{l}.xb"], S[f"L{l}.k"], "act"),
-                                            ("wv", S[f"L{l}.xb"], S[f"L{l}.v"], "act"),
-                                            ("wo", S[f"L{l}.v"], 2.0 ** -P.FX, "res")) + (() if c.moe else tuple(ffn)):
+            att = () if c.mla else (("wq", S[f"L{l}.xb"], S[f"L{l}.q"], "act"),
+                                    ("wk", S[f"L{l}.xb"], S[f"L{l}.k"], "act"),
+                                    ("wv", S[f"L{l}.xb"], S[f"L{l}.v"], "act"),
+                                    ("wo", S[f"L{l}.v"], 2.0 ** -P.FX, "res"))
+            for name, s_in, s_out, kind in att + (() if c.moe else tuple(ffn)):
                 L[name] = qmat(getattr(W, name)[l], s_in, s_out, kind)
             if c.moe:
                 # experts share the layer's h1 / h3 / hb scales (calibrated over all experts),
@@ -130,9 +135,10 @@ class IntLlama:
                 L["MG"], L["SG"] = _mq(S[f"L{l}.rl"] * np.log2(np.e) * (1 << P.UF), P.MBITS)
             L["n1"] = self._norm_consts(W.rms_att[l], S[f"L{l}.xb"])
             L["n2"] = self._norm_consts(W.rms_ffn[l], S[f"L{l}.xb2"])
-            # softmax: u = d * A * 2^UF, A = sq*sk*log2(e)/sqrt(hs)
-            A = S[f"L{l}.q"] * S[f"L{l}.k"] * np.log2(np.e) / np.sqrt(hs)
-            L["MA"], L["SA"] = _mq(A * (1 << P.UF), P.MBITS)
+            if not c.mla:
+                # softmax: u = d * A * 2^UF, A = sq*sk*log2(e)/sqrt(hs)
+                A = S[f"L{l}.q"] * S[f"L{l}.k"] * np.log2(np.e) / np.sqrt(hs)
+                L["MA"], L["SA"] = _mq(A * (1 << P.UF), P.MBITS)
             # SiLU LUT on int8 h1, output int16 scale s_sl
             s1 = S[f"L{l}.h1"]
             self.SLSH = max(0, P.AB - P.SLB)
@@ -166,7 +172,7 @@ class IntLlama:
         self.s = {}
         for k, v in f.trace.items():
             a = np.abs(np.array(v))
-            if k.endswith(".q") or k.endswith(".k"):
+            if k.endswith(".q") or k.endswith(".k") or k.endswith(".qpe") or k.endswith(".kpe"):
                 # RoPE mixes pairs: bound by the pair norm
                 a2 = np.array(v).reshape(len(v), -1, 2)
                 a = np.sqrt((a2 ** 2).sum(-1))
@@ -180,9 +186,52 @@ class IntLlama:
         assert np.abs(C).max() < (1 << (P.CBITS - 1)), "gamma constant overflow"
         return dict(C=C, SC=SC)
 
+    def _act_norm_consts(self, g, s_in, s_out, n):
+        """RMSNorm of an int activation vector (MLA latents): sums of squares in activation units,
+        1/n and eps given per instruction"""
+        d = self._norm_consts(g, s_out)
+        d.update(DM=int(round((1 << self.DIVS) / n)), EPS=int(round(1e-5 / (s_in * s_in))))
+        return d
+
+    def _mla_weights(self, l, L):
+        """multi-head latent attention in the chip's form. Cached per position: K = [c_kv, k_pe]
+        (kv_lora + rope_dim values, one shared key/value head); values are the c_kv part of K.
+          q path   cq = W_qa xb, cqn = norm(cq), q_nope = W_qn cqn,
+                   per head: q_h = [W_uk_h^T q_nope_h (kv_lora), rope(W_qpe_h cqn) (rope_dim)]
+          kv path  kva = W_dkv xb, c_kv = norm(kva[:kv_lora]) in place, k_pe = rope(kva[kv_lora:])
+          output   per head vo_h = W_uv_h att_h[:kv_lora];  x += W_o vo
+        The two score terms must share one scale: s_qc * s_c == s_qpe * s_kpe (per-row q scales)."""
+        W, c, P, S, qmat = self.W, self.c, self.p, self.s, self._qmat
+        H, nd, rd, vd, C = c.n_heads, c.nope_dim, c.rope_dim, c.v_dim, c.kv_lora
+        g = lambda k: S[f"L{l}.{k}"]
+        if c.q_lora:
+            L["wqa"] = qmat(W.wqa[l], g("xb"), g("cq"), "act")
+            L["nq"] = self._act_norm_consts(W.q_norm[l], g("cq"), g("cqn"), c.q_lora)
+            s_src = g("cqn")
+        else:
+            s_src = g("xb")
+        wqb = W.wqb[l].reshape(H, nd + rd, -1)
+        wkvb = W.wkvb[l].reshape(H, nd + vd, C)
+        s_c, s_kpe = g("ckv"), g("kpe")
+        Pd = max(g("qc") * s_c, g("qpe") * s_kpe)          # common score scale
+        s_qc, s_qpe = Pd / s_c, Pd / s_kpe
+        L["wqn"] = qmat(wqb[:, :nd].reshape(H * nd, -1), s_src, g("qn"), "act")
+        L["wqpe"] = [qmat(wqb[h, nd:], s_src, s_qpe, "act") for h in range(H)]
+        L["wuk"] = [qmat(np.ascontiguousarray(wkvb[h, :nd].T), g("qn"), s_qc, "act") for h in range(H)]
+        L["wkva"] = qmat(W.wkva[l], g("xb"), np.r_[np.full(C, g("kvc")), np.full(rd, s_kpe)], "act")
+        L["nkv"] = self._act_norm_consts(W.kv_norm[l], g("kvc"), s_c, C)
+        L["wuv"] = [qmat(wkvb[h, nd:], s_c, g("vo"), "act") for h in range(H)]
+        L["wo"] = qmat(W.wo[l], g("vo"), 2.0 ** -P.FX, "res")
+        A = Pd * np.log2(np.e) * c.mla_scale
+        L["MA"], L["SA"] = _mq(A * (1 << P.UF), P.MBITS)
+
     # ------------------------------------------------------------------ primitives
     def reset(self):
         c = self.c
+        if c.mla:
+            self.KC = np.zeros((c.n_layers, c.seq_len, c.kv_lora + c.rope_dim), I64)
+            self.VC = None
+            return
         self.KC = np.zeros((c.n_layers, c.seq_len, c.kv_dim), I64)
         self.VC = np.zeros((c.n_layers, c.seq_len, c.kv_dim), I64)
 
@@ -206,13 +255,21 @@ class IntLlama:
         t = (x * r) >> (P.RL - P.NT)
         return self.sat(_rshift_round(t * n["C"], n["SC"]), self.p.AB), r
 
+    def act_norm(self, v, n):
+        P = self.p
+        ss = int(np.sum(v * v))
+        mean = ((ss * n["DM"]) >> self.DIVS) + n["EPS"]
+        r = self.rsqrt(max(mean, 1))
+        t = (v * r) >> (P.RL - P.NT)
+        return self.sat(_rshift_round(t * n["C"], n["SC"]), P.AB)
+
     def matvec(self, Wd, v):
         acc = Wd["W"] @ v
         return acc, _rshift_round(acc * Wd["M"], Wd["S"])
 
     def rope(self, v, pos, n):
         P = self.p
-        hs = self.c.head_size
+        hs = self.RHS
         out = v.copy()
         cs, sn = self.COS[pos], self.SIN[pos]
         for i in range(0, n, 2):
@@ -229,6 +286,16 @@ class IntLlama:
         x = self.sat(_rshift_round(self.EMB[tok] * self.ME[tok], int(self.SE[tok])), P.XW)
         for l, L in enumerate(self.layers):
             xb, r1 = self.rmsnorm(x, L["n1"])
+            if c.mla:
+                x = self.sat(x + self.mla(l, L, xb, pos), P.XW)
+                xb2, _ = self.rmsnorm(x, L["n2"])
+                if c.moe:
+                    x = self.moe(L, x, xb2, trace, l)
+                else:
+                    x = self.sat(x + self.ffn(L, L, xb2)[3], P.XW)
+                if trace is not None:
+                    trace.setdefault(f"L{l}.x_out", []).append(np.array(x))
+                continue
             q = self.sat(self.matvec(L["wq"], xb)[1], self.p.AB)
             k = self.sat(self.matvec(L["wk"], xb)[1], self.p.AB)
             v = self.sat(self.matvec(L["wv"], xb)[1], self.p.AB)
@@ -269,6 +336,50 @@ class IntLlama:
             trace.setdefault("final", []).append(xf)
             trace.setdefault("acc", []).append(acc)
         return logits
+
+    def attend(self, l, L, q, nh, hs, kvmul, V, pos):
+        """integer softmax attention of nh heads (head size hs) over cache rows 0..pos"""
+        P = self.p
+        att = np.zeros(nh * hs, I64)
+        for h in range(nh):
+            kvh = (h // kvmul) * hs
+            qh = q[h * hs:(h + 1) * hs]
+            sc = self.KC[l, :pos + 1, kvh:kvh + hs] @ qh
+            d = sc.max() - sc
+            u = (d * L["MA"]) >> L["SA"]
+            ip, fp = u >> P.UF, u & ((1 << P.UF) - 1)
+            e = np.where(ip < 32, self.EXP2[fp] >> np.minimum(ip, 31), 0)
+            rec = (1 << P.RECF) // int(e.sum())
+            num = e @ V[l, :pos + 1, kvh:kvh + hs]
+            att[h * hs:(h + 1) * hs] = self.sat((num * rec + (1 << (P.RECF - 1))) >> P.RECF, P.AB)
+        return att
+
+    def mla(self, l, L, xb, pos):
+        """latent attention, in the order the compiled program runs it; returns the W_o output"""
+        c, AB = self.c, self.p.AB
+        H, nd, rd, vd, C = c.n_heads, c.nope_dim, c.rope_dim, c.v_dim, c.kv_lora
+        HSK = C + rd
+        src = xb
+        if c.q_lora:
+            cq = self.sat(self.matvec(L["wqa"], xb)[1], AB)
+            src = self.act_norm(cq, L["nq"])
+        qn = self.sat(self.matvec(L["wqn"], src)[1], AB)
+        q = np.zeros(H * HSK, I64)
+        for h in range(H):
+            q[h * HSK + C:(h + 1) * HSK] = self.sat(self.matvec(L["wqpe"][h], src)[1], AB)
+        for h in range(H):
+            q[h * HSK:h * HSK + C] = self.sat(self.matvec(L["wuk"][h], qn[h * nd:(h + 1) * nd])[1], AB)
+        k = self.sat(self.matvec(L["wkva"], xb)[1], AB)
+        k[:C] = self.act_norm(k[:C], L["nkv"])
+        for h in range(H):
+            q[h * HSK + C:(h + 1) * HSK] = self.rope(q[h * HSK + C:(h + 1) * HSK], pos, rd)
+        k[C:] = self.rope(k[C:], pos, rd)
+        self.KC[l, pos] = k
+        att = self.attend(l, L, q, H, HSK, H, self.KC, pos)       # values = the cached keys
+        vo = np.zeros(H * vd, I64)
+        for h in range(H):
+            vo[h * vd:(h + 1) * vd] = self.sat(self.matvec(L["wuv"][h], att[h * HSK:h * HSK + C])[1], AB)
+        return self.matvec(L["wo"], vo)[1]
 
     def ffn(self, L, E, xb2):
         """SwiGLU FFN with the layer's tables L and the weights E (the layer or one expert)"""
@@ -323,7 +434,9 @@ class IntLlama:
         c = self.c
         n = c.vocab_size * c.dim
         for L in self.layers:
-            n += sum(L[k]["W"].size for k in ("wq", "wk", "wv", "wo", "w1", "w2", "w3", "wr") if k in L)
+            n += sum(L[k]["W"].size for k in ("wq", "wk", "wv", "wo", "w1", "w2", "w3", "wr", "wqa", "wqn", "wkva")
+                     if k in L)
+            n += sum(m["W"].size for k in ("wqpe", "wuk", "wuv") for m in L.get(k, []))
             for E in L.get("experts", []) + L.get("shared", []):
                 n += sum(E[k]["W"].size for k in ("w1", "w2", "w3"))
         return 8 * n
