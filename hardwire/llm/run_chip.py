@@ -29,7 +29,8 @@ module tb;
   wire [@TOKW@-1:0] tok_out;
   wire signed [47:0] best_logit;
   llm_chip #(.MEMDIR("./")) dut(.clk(clk), .rst_n(rst_n), .start(start), .tok_in(tok_in), .pos_in(pos_in),
-                                .done(done), .tok_out(tok_out), .best_logit(best_logit), .busy(busy));
+                                .done(done), .tok_out(tok_out), .best_logit(best_logit), .busy(busy),
+                                .x_in('0), .x_out(), .a_in('0), .a_out(), .best_in(48'sd0), .besti_in('0));
   always #5 clk = ~clk;
   reg [@TOKW@-1:0] prompt [0:@PLEN@-1];
   integer pos, f, cyc = 0, t0;

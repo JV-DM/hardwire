@@ -195,6 +195,11 @@ def main(tok=None):
         ok &= good
         conv[label] = npz
         print(f"{label}: max |logit difference| / max |logit| = {err:.2e} {'OK' if good else 'FAIL'}")
+        if label.startswith("Kimi K2 shape"):     # the streaming path: a model directory, layer by layer
+            Wd = hf.convert(path, 128, log=lambda *_: None, out=os.path.join(d, f"m{i}_dir"), dtype=np.float32)
+            errd = compare(m, Wd)
+            ok &= errd < tol
+            print(f"{label}, streamed to a model directory: {errd:.2e} {'OK' if errd < tol else 'FAIL'}")
     # refusals
     for kind, kw, why in (("llama", dict(attention_bias=True), "bias"),):
         path = os.path.join(d, "refuse")

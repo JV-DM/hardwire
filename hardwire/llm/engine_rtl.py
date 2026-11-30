@@ -42,7 +42,11 @@ module llm_engine #(parameter MEMDIR = "./")(
   output reg         done,
   output reg  [@TOKW@-1:0] tok_out,
   output reg  signed [47:0] best_logit,
-  output wire        busy
+  output wire        busy,
+  // ---- die-to-die interface (multi-die systems): residual, one activation vector, best logit so far
+  input  wire [@DIM@*@XW@-1:0] x_in,  output wire [@DIM@*@XW@-1:0] x_out,
+  input  wire [@DIM@*@AB@-1:0] a_in,  output wire [@DIM@*@AB@-1:0] a_out,
+  input  wire signed [47:0] best_in, input wire [@TOKW@-1:0] besti_in
 );
   localparam AB = @AB@, XW = @XW@, DIM = @DIM@, KVD = @KVD@, NH = @NH@, NKVH = @NKVH@, KVMUL = @KVMUL@;
   localparam HS = @HS@, HW = @HW@, SEQ = @SEQ@, RL = @RL@, MANT = @MANT@, NT = @NT@, ROPE_F = @ROPE_F@, UF = @UF@;
@@ -76,6 +80,11 @@ module llm_engine #(parameter MEMDIR = "./")(
   reg [8*XW-1:0] xrow [0:XROWS-1];             // residual stream, 8 values per row
   localparam NROW = @N_ACT@ / 8 + R;            // + R rows so R-row reads never leave the array
   reg [8*AB-1:0] actm [0:NROW-1];
+  genvar gio;
+  generate for (gio = 0; gio < DIM / 8; gio = gio + 1) begin : dio
+    assign x_out[8*XW*gio +: 8*XW] = xrow[gio];
+    assign a_out[8*AB*gio +: 8*AB] = actm[@AOUT@ / 8 + gio];
+  end endgenerate
   integer ii;
   initial begin
     for (ii = 0; ii < NROW; ii = ii + 1) actm[ii] = 0;   // padding lanes read as zero
@@ -112,7 +121,7 @@ module llm_engine #(parameter MEMDIR = "./")(
   // ------------------------------------------------------------------ state
   localparam S_IDLE = 0, S_FETCH = 1, S_EMB = 2, S_N1 = 3, S_N2 = 4, S_N3 = 5, S_MV = 6, S_MVF = 7,
              S_ROPE = 8, S_KV = 9, S_A1 = 10, S_A2 = 11, S_DIV = 12, S_A4 = 13, S_SILU = 14, S_DONE = 15,
-             S_AQ = 16, S_TK = 17, S_TG = 18, S_TD = 19, S_GS = 20, S_GK = 21;
+             S_AQ = 16, S_TK = 17, S_TG = 18, S_TD = 19, S_GS = 20, S_GK = 21, S_TO = 22, S_XI = 23;
   reg [4:0] st;
   assign busy = (st != S_IDLE);
   reg [@TOKW@-1:0] tok;
@@ -141,6 +150,9 @@ module llm_engine #(parameter MEMDIR = "./")(
   reg [31:0] gsum, grec, gdr;
   reg [15:0] tj, te, tbi;
   reg signed [31:0] tbest;
+  reg signed [AB-1:0] rmaxl;             // largest chosen logit (softmax gates)
+  reg [15:0] tc;
+  reg [15:0] xlo, xhi;                   // experts of this layer held by this die: [xlo, xhi)
   reg signed [31:0] gb1, gb2;            // best two choices of the group being scanned
   reg gh1, gh2;
   reg [7:0] tgi;
@@ -196,8 +208,11 @@ module llm_engine #(parameter MEMDIR = "./")(
   wire xind = (f_op == @OP_MATVEC@) && (f_l != 0);
   wire [15:0] xslot = xind ? (f_l - 1) : 16'd0;
   wire [15:0] xexp = sel[xslot];
-  wire [47:0] xoff_w = xind ? xexp * f_c * f_cw : 48'd0;
-  wire [47:0] xoff_rq = xind ? xexp * f_c : 48'd0;
+  wire [47:0] xoff_w = xind ? (xexp - xlo) * f_c * f_cw : 48'd0;
+  wire [47:0] xoff_rq = xind ? (xexp - xlo) * f_c : 48'd0;
+  // expert slot whose expert lives on another die: its instructions are skipped
+  wire xskip = (f_op == @OP_MATVEC@ || f_op == @OP_SILU@) && (f_l != 0) &&
+               (sel[f_l - 1] < xlo || sel[f_l - 1] >= xhi);
   assign wrom_a = f_w + xoff_w + ni * f_cw + nwi;
   assign crom_a = emb_next ? (f_w + (tok / NB) * f_cw + ni) : (f_w + ni * f_cw + nwi);
   wire use_c = (f_mode == @MODE_LOGITS@);
@@ -385,10 +400,17 @@ module llm_engine #(parameter MEMDIR = "./")(
 `endif
           i <= 0; wi <= 0; ss <= 0; hp <= 0; t <= 0; w <= 0;
           for (b = 0; b < NB; b = b + 1) acc[b] <= 0;
-          case (f_op)
+          if (f_op == @OP_ROUTE@) begin xlo <= f_b; xhi <= (f_e == 0) ? NE : f_e; end
+          if (xskip) pc <= pc + 1;
+          else case (f_op)
             @OP_EMBED@:   st <= S_EMB;
             @OP_NORM@:    st <= S_N1;
-            @OP_MATVEC@:  begin st <= S_MV; best <= -48'sd1 <<< 46; besti <= 0; end
+            @OP_MATVEC@:  begin
+              st <= S_MV;
+              if (f_b != 0 && f_mode == @MODE_LOGITS@) begin best <= best_in; besti <= besti_in; end   // continue
+              else begin best <= -48'sd1 <<< 46; besti <= 0; end
+            end
+            @OP_XIN@:     begin st <= S_XI; if (f_mode[2]) begin best_logit <= best_in; tok_out <= besti_in; end end
             @OP_ROUTE@:   st <= S_MV;
             @OP_ROPE@:    st <= S_ROPE;
             @OP_KVSTORE@: st <= S_KV;
@@ -396,6 +418,15 @@ module llm_engine #(parameter MEMDIR = "./")(
             @OP_SILU@:    st <= S_SILU;
             default:      st <= S_DONE;
           endcase
+        end
+        // die input: residual and / or one activation vector, R rows per cycle
+        S_XI: begin
+          for (b = 0; b < R; b = b + 1)
+            if ((i*R + b) * 8 < DIM) begin
+              if (f_mode[0]) xrow[i*R + b] <= x_in[8*XW*(i*R + b) +: 8*XW];
+              if (f_mode[1]) actm[(f_b >> 3) + i*R + b] <= a_in[8*AB*(i*R + b) +: 8*AB];
+            end
+          if ((i + 1) * R * 8 >= DIM) begin pc <= pc + 1; st <= S_FETCH; end else i <= i + 1;
         end
         S_EMB: begin
           for (b = 0; b < R; b = b + 1) if ((i*R + b) * 8 < f_n) xrow[i*R + b] <= emb_row[b];
@@ -428,7 +459,7 @@ module llm_engine #(parameter MEMDIR = "./")(
                   @MODE_RESADD@: xrow[rr >> 3][XW*(rr & 7) +: XW] <= satxw(xl(xrow[rr >> 3], rr & 7) + bq[b]);
                   @MODE_GRES@:   xrow[rr >> 3][XW*(rr & 7) +: XW] <= satxw(xl(xrow[rr >> 3], rr & 7) +
                                    ((bq[b] * gate + (64'sd1 <<< (GF - 1))) >>> GF));
-                  default: if (bprod[b] > tb) begin tb = bprod[b]; ti = rr; end
+                  default: if (bprod[b] > tb) begin tb = bprod[b]; ti = rr + f_e; end
                 endcase
               end
             end
@@ -462,21 +493,32 @@ module llm_engine #(parameter MEMDIR = "./")(
                 bv = rcv[q]; bi = te + q; bh = 1'b1;
               end
           if (te + RT >= NE) begin
-            sel[tj] <= bi;
             used[bi] <= 1'b1;
+            if (tj == 0) rmaxl <= rlog[bi];
             thave <= 1'b0; te <= 0;
-            if (tj == TOPK - 1) begin st <= S_TG; tj <= 0; gsum <= 0; end else tj <= tj + 1;
+            if (tj == TOPK - 1) begin st <= S_TO; tc <= 0; end else tj <= tj + 1;
           end else begin
             tbest <= bv; tbi <= bi; thave <= bh;
             te <= te + RT;
           end
+        end
+        // chosen experts in ascending order (RT per cycle): a layer split over dies adds its experts
+        // to the residual in the same order on every die
+        S_TO: begin : tob
+          reg [15:0] cn;
+          integer q;
+          cn = tc;
+          for (q = 0; q < RT; q = q + 1)
+            if (te + q < NE && used[te + q]) begin sel[cn] <= te + q; cn = cn + 1; end
+          tc <= cn;
+          if (te + RT >= NE) begin st <= S_TG; tj <= 0; gsum <= 0; te <= 0; end else te <= te + RT;
         end
         // gate exponents: e_j = 2^-(u) via the exp2 table, u = (logit_max - logit_j) * M >> S
         S_TG: begin : tgb
           reg signed [63:0] gd, gu;
           reg [63:0] gip;
           reg [15:0] ge;
-          gd = rlog[sel[0]] - rlog[sel[tj]];
+          gd = rmaxl - rlog[sel[tj]];
           gu = (gd * $signed({1'b0, f_M})) >>> f_S;
           gip = gu >> UF;
           ge = RSIG ? silu_q[15:0] : (gip >= 16) ? 16'd0 : (exprom[gu[UF-1:0]] >> gip[4:0]);
@@ -710,7 +752,10 @@ endmodule
 module llm_chip #(parameter MEMDIR = "./")(
   input  wire clk, input wire rst_n, input wire start,
   input  wire [@TOKW@-1:0] tok_in, input wire [@POSW@-1:0] pos_in,
-  output wire done, output wire [@TOKW@-1:0] tok_out, output wire signed [47:0] best_logit, output wire busy
+  output wire done, output wire [@TOKW@-1:0] tok_out, output wire signed [47:0] best_logit, output wire busy,
+  input  wire [@DIM@*@XW@-1:0] x_in,  output wire [@DIM@*@XW@-1:0] x_out,
+  input  wire [@DIM@*@AB@-1:0] a_in,  output wire [@DIM@*@AB@-1:0] a_out,
+  input  wire signed [47:0] best_in, input wire [@TOKW@-1:0] besti_in
 );
   wire [@WAW@-1:0] wrom_a; wire [@NB@*@R@*8*@WBL@-1:0] wrom_q; wire [@CAW@-1:0] crom_a; wire [@NB@*@R@*64-1:0] crom_q;
   wire [@RQAW@-1:0] rq_a; wire [@NB@*24-1:0] rq_q;
@@ -733,6 +778,7 @@ def gen_engine(params) -> str:
     rep = dict(params)
     rep.setdefault("RHS", params["HS"])
     rep.setdefault("VFK", 0)
+    rep.setdefault("AOUT", params["lay"]["xf"])
     for k_, v_ in dict(RSIG=0, RNORM=1, NGRP=1, TKG=1, N_RB=1).items():
         rep.setdefault(k_, v_)
     for nm, v in params["lay"].items():

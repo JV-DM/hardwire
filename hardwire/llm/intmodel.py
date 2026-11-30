@@ -46,6 +46,24 @@ def _mq(m: float, mbits: int = 16):
     return M, s
 
 
+def _mq_vec(m, mbits: int = 16):
+    """_mq for an array of multipliers (same results, element by element)"""
+    m = np.asarray(m, np.float64)
+    lim = (1 << (mbits - 1)) - 1
+    pos = m > 0
+    mm = np.where(pos, m, 1.0)
+    s = np.clip(np.floor(np.log2(lim / mm)), 0, 62).astype(np.int64)
+    with np.errstate(invalid="ignore", over="ignore"):
+        M = np.round(mm * np.exp2(s.astype(np.float64))).astype(np.int64)
+    while True:
+        bad = (M > lim) & (s > 0)
+        if not bad.any():
+            break
+        s = np.where(bad, s - 1, s)
+        M = np.where(bad, np.round(mm * np.exp2(s.astype(np.float64))).astype(np.int64), M)
+    return np.where(pos, M, 0), np.where(pos, s, 0)
+
+
 def _rshift_round(v, s):
     """round-half-up arithmetic shift (works on numpy int64 arrays and ints)."""
     if np.isscalar(s) and s == 0:
@@ -73,6 +91,53 @@ class Params:
     GF: int = 15          # mixture-of-experts gate fraction bits
 
 
+class _Acc:
+    def __init__(self, pair):
+        self.m, self.pair = 0.0, pair
+
+    def append(self, v):
+        v = np.asarray(v, np.float64)
+        a = np.sqrt((v.reshape(-1, 2) ** 2).sum(-1)) if self.pair else np.abs(v)   # RoPE mixes pairs
+        self.m = max(self.m, float(a.max()) if a.size else 0.0)
+
+
+class _MaxTrace(dict):
+    """FloatLlama trace that keeps only the largest magnitude seen per activation"""
+
+    def setdefault(self, k, default=None):
+        if k not in self:
+            self[k] = _Acc(k.endswith((".q", ".k", ".qpe", ".kpe")))
+        return self[k]
+
+
+class _Lazy:
+    """a list whose items are built on first use; keeps at most `keep` of them (0: all)"""
+
+    def __init__(self, make, n, keep=0):
+        self.make, self.n, self.keep, self.items = make, n, keep, {}
+
+    def __len__(self):
+        return self.n
+
+    def __getitem__(self, i):
+        if i < 0:
+            i += self.n
+        if not 0 <= i < self.n:
+            raise IndexError(i)
+        if i not in self.items:
+            if self.keep and len(self.items) >= self.keep:
+                self.items.pop(next(iter(self.items)))
+            self.items[i] = self.make(i)
+        return self.items[i]
+
+    def __iter__(self):
+        return (self[i] for i in range(self.n))
+
+
+def _Layers(q, keep=0):
+    return _Lazy(q._build_layer, q.c.n_layers, keep)
+
+
 def qrow(W: np.ndarray, qmax: int = 127):
     """per-row symmetric quantization to [-qmax, qmax] (qmax=1: ternary). Returns (Wq, scale per row)."""
     amax = np.abs(W).max(axis=1)
@@ -81,10 +146,18 @@ def qrow(W: np.ndarray, qmax: int = 127):
 
 
 class IntLlama:
-    def __init__(self, W: LlamaWeights, calib_prompts: List[List[int]], p: Params = Params(), calib_steps=200):
+    def __init__(self, W: LlamaWeights, calib_prompts: List[List[int]], p: Params = Params(), calib_steps=200,
+                 scales: Dict = None, cache_layers: int = 0, cache_experts: int = 0):
+        """scales: activation scales from an earlier calibration (save_scales); cache_layers /
+        cache_experts: how many quantized layers / experts per layer to keep in memory (0: all).
+        Big models (Kimi K2) quantize each layer and each expert only when it is first used."""
         self.W, self.c, self.p = W, W.cfg, p
+        self.cache_experts = cache_experts
         c = self.c
-        self._calibrate(calib_prompts, calib_steps)
+        if scales is not None:
+            self.s = dict(scales)
+        else:
+            self._calibrate(calib_prompts, calib_steps)
         P = p
         # --- static tables -----------------------------------------------------------
         self.RSQ = np.array([0] + [int(round((1 << P.RL) / np.sqrt(m))) for m in range(1, 1 << P.MANT)], I64)
@@ -99,73 +172,19 @@ class IntLlama:
         dvs = 16
         self.DIVM, self.DIVS = int(round((1 << dvs) / c.dim)), dvs
         self.EPS = int(round(1e-5 * (1 << (2 * P.FX))))
-        # --- weights -----------------------------------------------------------------
+        # --- weights (quantized layer by layer, on demand) -----------------------------
         S = self.s
-        self.layers = []
         qmax = (1 << (P.WB - 1)) - 1
+        self.SLSH = max(0, P.AB - P.SLB)
+        self.AOFF = 1 << (P.AB - 1 - self.SLSH)
 
         def qmat(Wf, s_in, s_out, kind):
-            Wq, sw = qrow(Wf, qmax)
+            Wq, sw = qrow(np.asarray(Wf, np.float32), qmax)
             so = np.broadcast_to(np.asarray(s_out, np.float64), sw.shape)    # per-row output scales allowed
-            ms = [_mq(s_in * sw[r] / so[r], P.MBITS) for r in range(len(sw))]
-            return dict(W=Wq, M=np.array([m for m, _ in ms], I64), S=np.array([s for _, s in ms], I64), kind=kind)
+            M_, S_ = _mq_vec(s_in * sw / so, P.MBITS)
+            return dict(W=Wq.astype(np.int8 if qmax <= 127 else I64), M=M_, S=S_, kind=kind)
         self._qmat = qmat
-
-        for l in range(c.n_layers):
-            L = {}
-            if c.mla:
-                self._mla_weights(l, L)
-            ffn = [("w1", S[f"L{l}.xb2"], S[f"L{l}.h1"], "act"), ("w3", S[f"L{l}.xb2"], S[f"L{l}.h3"], "act"),
-                   ("w2", S[f"L{l}.hb"], 2.0 ** -P.FX, "res")]
-            att = () if c.mla else (("wq", S[f"L{l}.xb"], S[f"L{l}.q"], "act"),
-                                    ("wk", S[f"L{l}.xb"], S[f"L{l}.k"], "act"),
-                                    ("wv", S[f"L{l}.xb"], S[f"L{l}.v"], "act"),
-                                    ("wo", S[f"L{l}.v"], 2.0 ** -P.FX, "res"))
-            for name, s_in, s_out, kind in att:
-                L[name] = qmat(getattr(W, name)[l], s_in, s_out, kind)
-            L["moe"] = c.is_moe(l)
-            fw = lambda ws: dict(zip(("w1", "w2", "w3"), ws))
-            if not L["moe"]:
-                d_ = fw(W.dense_ffn(l))
-                for nm, si, so, k in ffn:
-                    L[nm] = qmat(d_[nm], si, so, k)
-            else:
-                # experts share the layer's h1 / h3 / hb scales (calibrated over all experts),
-                # so one SiLU table and one gating rule serve them all. The routed scaling factor
-                # is folded into the routed experts' w2 output scale.
-                rffn = [(nm, si, so / c.route_scale if nm == "w2" else so, k) for nm, si, so, k in ffn]
-                L["experts"] = [{nm: qmat(fw(W.expert(l, e))[nm], si, so, k) for nm, si, so, k in rffn}
-                                for e in range(c.n_experts)]
-                L["shared"] = [{nm: qmat(fw(W.shared_expert(l, e))[nm], si, so, k) for nm, si, so, k in ffn}
-                               for e in range(c.n_shared)]
-                L["wr"] = qmat(W.router_w(l), S[f"L{l}.xb2"], S[f"L{l}.rl"], "act")
-                if c.router == "softmax":
-                    # gate softmax in the log2 domain, like attention: u = d * s_rl * log2(e) * 2^UF
-                    L["MG"], L["SG"] = _mq(S[f"L{l}.rl"] * np.log2(np.e) * (1 << P.UF), P.MBITS)
-                else:
-                    # sigmoid of every possible logit (Q15) and the selection bias (Q15)
-                    xs = np.arange(-(1 << (P.AB - 1)), 1 << (P.AB - 1)) * S[f"L{l}.rl"]
-                    L["SIG"] = np.minimum(np.round((1 << 15) / (1 + np.exp(-xs))), 32767).astype(I64)
-                    L["RB"] = np.round(W.router_bias(l).astype(np.float64) * (1 << 15)).astype(I64)
-                    assert np.abs(L["RB"]).max() < (1 << 23), "router bias too large"
-                    L["MG"] = L["SG"] = 0
-            L["n1"] = self._norm_consts(W.rms_att[l], S[f"L{l}.xb"])
-            L["n2"] = self._norm_consts(W.rms_ffn[l], S[f"L{l}.xb2"])
-            if not c.mla:
-                # softmax: u = d * A * 2^UF, A = sq*sk*log2(e)/sqrt(hs)
-                A = S[f"L{l}.q"] * S[f"L{l}.k"] * np.log2(np.e) / np.sqrt(hs)
-                L["MA"], L["SA"] = _mq(A * (1 << P.UF), P.MBITS)
-            # SiLU LUT on int8 h1, output int16 scale s_sl
-            s1 = S[f"L{l}.h1"]
-            self.SLSH = max(0, P.AB - P.SLB)
-            self.AOFF = 1 << (P.AB - 1 - self.SLSH)
-            # bucket i covers h1 in [i*2^SLSH, (i+1)*2^SLSH): evaluate at its centre
-            xs = (np.arange(-self.AOFF, self.AOFF) * (1 << self.SLSH) + ((1 << self.SLSH) - 1) / 2.0) * s1
-            sl = xs / (1 + np.exp(-xs))
-            s_sl = np.abs(sl).max() / 32767.0
-            L["SILU"] = np.round(sl / s_sl).astype(I64)          # index = h1 + 128
-            L["MH"], L["SH"] = _mq(s_sl * S[f"L{l}.h3"] / S[f"L{l}.hb"], P.MBITS)
-            self.layers.append(L)
+        self.layers = _Layers(self, cache_layers)
         self.nf = self._norm_consts(W.rms_final, S["final"])
         Wc, swc = qrow(W.wcls)
         self.WCLS = Wc
@@ -177,22 +196,82 @@ class IntLlama:
         self.SE = np.array([s for _, s in ms], I64)
         self.reset()
 
+    def _build_layer(self, l):
+        """quantize layer l (on demand: a die only ever builds its own layers)"""
+        W, c, P, S, qmat = self.W, self.c, self.p, self.s, self._qmat
+        hs = c.head_size
+        L = {}
+        if c.mla:
+            self._mla_weights(l, L)
+        ffn = [("w1", S[f"L{l}.xb2"], S[f"L{l}.h1"], "act"), ("w3", S[f"L{l}.xb2"], S[f"L{l}.h3"], "act"),
+               ("w2", S[f"L{l}.hb"], 2.0 ** -P.FX, "res")]
+        att = () if c.mla else (("wq", S[f"L{l}.xb"], S[f"L{l}.q"], "act"),
+                                ("wk", S[f"L{l}.xb"], S[f"L{l}.k"], "act"),
+                                ("wv", S[f"L{l}.xb"], S[f"L{l}.v"], "act"),
+                                ("wo", S[f"L{l}.v"], 2.0 ** -P.FX, "res"))
+        for name, s_in, s_out, kind in att:
+            L[name] = qmat(getattr(W, name)[l], s_in, s_out, kind)
+        L["moe"] = c.is_moe(l)
+        fw = lambda ws: dict(zip(("w1", "w2", "w3"), ws))
+        if not L["moe"]:
+            d_ = fw(W.dense_ffn(l))
+            for nm, si, so, k in ffn:
+                L[nm] = qmat(d_[nm], si, so, k)
+        else:
+            # experts share the layer's h1 / h3 / hb scales (calibrated over all experts),
+            # so one SiLU table and one gating rule serve them all. The routed scaling factor
+            # is folded into the routed experts' w2 output scale.
+            rffn = [(nm, si, so / c.route_scale if nm == "w2" else so, k) for nm, si, so, k in ffn]
+            L["experts"] = _Lazy(lambda e: {nm: qmat(fw(W.expert(l, e))[nm], si, so, k) for nm, si, so, k in rffn},
+                                 c.n_experts, self.cache_experts)
+            L["shared"] = [{nm: qmat(fw(W.shared_expert(l, e))[nm], si, so, k) for nm, si, so, k in ffn}
+                           for e in range(c.n_shared)]
+            L["wr"] = qmat(W.router_w(l), S[f"L{l}.xb2"], S[f"L{l}.rl"], "act")
+            if c.router == "softmax":
+                # gate softmax in the log2 domain, like attention: u = d * s_rl * log2(e) * 2^UF
+                L["MG"], L["SG"] = _mq(S[f"L{l}.rl"] * np.log2(np.e) * (1 << P.UF), P.MBITS)
+            else:
+                # sigmoid of every possible logit (Q15) and the selection bias (Q15)
+                xs = np.arange(-(1 << (P.AB - 1)), 1 << (P.AB - 1)) * S[f"L{l}.rl"]
+                L["SIG"] = np.minimum(np.round((1 << 15) / (1 + np.exp(-xs))), 32767).astype(I64)
+                L["RB"] = np.round(W.router_bias(l).astype(np.float64) * (1 << 15)).astype(I64)
+                assert np.abs(L["RB"]).max() < (1 << 23), "router bias too large"
+                L["MG"] = L["SG"] = 0
+        L["n1"] = self._norm_consts(W.rms_att[l], S[f"L{l}.xb"])
+        L["n2"] = self._norm_consts(W.rms_ffn[l], S[f"L{l}.xb2"])
+        if not c.mla:
+            # softmax: u = d * A * 2^UF, A = sq*sk*log2(e)/sqrt(hs)
+            A = S[f"L{l}.q"] * S[f"L{l}.k"] * np.log2(np.e) / np.sqrt(hs)
+            L["MA"], L["SA"] = _mq(A * (1 << P.UF), P.MBITS)
+        # SiLU LUT on int8 h1, output int16 scale s_sl
+        s1 = S[f"L{l}.h1"]
+        self.SLSH = max(0, P.AB - P.SLB)
+        self.AOFF = 1 << (P.AB - 1 - self.SLSH)
+        # bucket i covers h1 in [i*2^SLSH, (i+1)*2^SLSH): evaluate at its centre
+        xs = (np.arange(-self.AOFF, self.AOFF) * (1 << self.SLSH) + ((1 << self.SLSH) - 1) / 2.0) * s1
+        sl = xs / (1 + np.exp(-xs))
+        s_sl = np.abs(sl).max() / 32767.0
+        L["SILU"] = np.round(sl / s_sl).astype(I64)          # index = h1 + 128
+        L["MH"], L["SH"] = _mq(s_sl * S[f"L{l}.h3"] / S[f"L{l}.hb"], P.MBITS)
+        return L
+
     # ------------------------------------------------------------------ calibration
     def _calibrate(self, prompts, steps):
-        f = FloatLlama(self.W)
-        f.trace = {}
+        tr = _MaxTrace()                     # running maxima only: memory does not grow with the model
         for pr in prompts:
             g = FloatLlama(self.W)
-            g.trace = f.trace
+            g.trace = tr
             generate(g, pr, min(steps, self.c.seq_len))
-        self.s = {}
-        for k, v in f.trace.items():
-            a = np.abs(np.array(v))
-            if k.endswith(".q") or k.endswith(".k") or k.endswith(".qpe") or k.endswith(".kpe"):
-                # RoPE mixes pairs: bound by the pair norm
-                a2 = np.array(v).reshape(len(v), -1, 2)
-                a = np.sqrt((a2 ** 2).sum(-1))
-            self.s[k] = max(float(a.max()) * self.p.margin, 1e-6) / ((1 << (self.p.AB - 1)) - 1)
+        self.s = {k: max(v.m * self.p.margin, 1e-6) / ((1 << (self.p.AB - 1)) - 1) for k, v in tr.items()}
+
+    def save_scales(self, path):
+        import json
+        json.dump(self.s, open(path, "w"), indent=0)
+
+    @staticmethod
+    def load_scales(path):
+        import json
+        return json.load(open(path))
 
     def _norm_consts(self, g, s_out):
         P = self.p
@@ -280,7 +359,11 @@ class IntLlama:
         return self.sat(_rshift_round(t * n["C"], n["SC"]), P.AB)
 
     def matvec(self, Wd, v):
-        acc = Wd["W"] @ v
+        W = Wd["W"]
+        if W.size > 65536:      # big matrices through BLAS: float64 sums of int8 x int12 products are exact
+            acc = np.rint(W.astype(np.float64) @ np.asarray(v, np.float64)).astype(I64)
+        else:
+            acc = W.astype(I64) @ v
         return acc, _rshift_round(acc * Wd["M"], Wd["S"])
 
     def rope(self, v, pos, n):
@@ -426,7 +509,14 @@ class IntLlama:
             ex.append(int(self.EXP2[fp]) >> ip if ip < 32 else 0)
         rec = (1 << P.RECF) // sum(ex)
         g = [(e_ * rec + (1 << (P.RECF - P.GF - 1))) >> (P.RECF - P.GF) for e_ in ex]
-        return rl, sel, g
+        return self._ascending(rl, sel, g)
+
+    @staticmethod
+    def _ascending(rl, sel, g):
+        """the chosen experts run in ascending expert order (so a layer whose experts are spread over
+        several dies, each holding a contiguous range, adds them to the residual in the same order)"""
+        o = sorted(range(len(sel)), key=lambda j: sel[j])
+        return rl, [sel[j] for j in o], [g[j] for j in o]
 
     def route_sigmoid(self, L, rl):
         """DeepSeek-V3 / Kimi K2 routing with integers: s = SIG[rl] (Q15), choice = s + bias (Q15);
@@ -461,7 +551,7 @@ class IntLlama:
         w = [int(sg[e]) for e in sel]
         rec = (1 << P.RECF) // max(sum(w), 1) if c.norm_topk else 1 << (P.RECF - 15)
         g = [(w_ * rec + (1 << (P.RECF - P.GF - 1))) >> (P.RECF - P.GF) for w_ in w]
-        return rl, sel, g
+        return self._ascending(rl, sel, g)
 
     def moe(self, L, x, xb2, trace=None, l=0):
         P = self.p
@@ -490,6 +580,6 @@ class IntLlama:
             n += sum(L[k]["W"].size for k in ("wq", "wk", "wv", "wo", "w1", "w2", "w3", "wr", "wqa", "wqn", "wkva")
                      if k in L)
             n += sum(m["W"].size for k in ("wqpe", "wuk", "wuv") for m in L.get(k, []))
-            for E in L.get("experts", []) + L.get("shared", []):
+            for E in list(L.get("experts", [])) + list(L.get("shared", [])):
                 n += sum(E[k]["W"].size for k in ("w1", "w2", "w3"))
         return 8 * n

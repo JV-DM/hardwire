@@ -92,6 +92,7 @@ Tapeout project: see [docs/small-networks.md](docs/small-networks.md).
 | [Getting started](docs/getting-started.md) | installing the tools, getting models, first build |
 | [How it works](docs/concepts.md) | the ideas in plain language: hardwired weights, the engine, ROM, KV cache, multi-chip |
 | [Building an LLM chip](docs/llm-chip.md) | `hardwire chip` and `hardwire run`: options, outputs, verification |
+| [Multi-die systems](docs/system.md) | `hardwire system`: a model over several dies, RTL-verified; emulating Kimi K2 (1T) |
 | [Hugging Face models](docs/models.md) | `hardwire convert`: Llama, Mistral, Mixtral, DeepSeek latent attention; what is refused and why |
 | [Planning big models](docs/planning.md) | `hardwire plan`: multi-chip systems, process nodes, assumptions |
 | [Mask ROM](docs/mask-rom.md) | how the weights become layout, and how it is checked |

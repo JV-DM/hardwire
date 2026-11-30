@@ -203,7 +203,60 @@ def _permute(w, heads, hd):
     return w.reshape(heads, 2, hd // 2, in_dim).transpose(0, 2, 1, 3).reshape(out_dim, in_dim)
 
 
-def convert(model_dir: str, context: int = 2048, log=print) -> LlamaWeights:
+class _MemSink(dict):
+    def stack(self, name, gen):
+        self[name] = np.stack(list(gen))
+
+    def stack_experts(self, name, layers, E, fn):
+        self[name] = np.stack([np.stack([fn(l, e) for e in range(E)]) for l in layers])
+
+    def finish(self, c, tied):
+        return LlamaWeights(c, {k: np.ascontiguousarray(v, dtype=F32) for k, v in self.items()})
+
+
+class _DirSink:
+    """writes the converted model straight to a model directory, one layer (or expert) at a time"""
+
+    def __init__(self, path, dtype):
+        from .model import ModelWriter
+        self.w = ModelWriter(path, dtype)
+        self.keys = set()
+
+    def __setitem__(self, name, a):
+        self.w.put(name, a)
+        self.keys.add(name)
+
+    def __contains__(self, name):
+        return name in self.keys
+
+    def stack(self, name, gen):
+        self.w.stack(name, gen)
+        self.keys.add(name)
+
+    def stack_experts(self, name, layers, E, fn):
+        d = os.path.join(self.w.path, name)
+        os.makedirs(d, exist_ok=True)
+        n = 0
+        for i, l in enumerate(layers):
+            mm = None
+            for e in range(E):
+                a = fn(l, e)
+                if mm is None:
+                    mm = np.lib.format.open_memmap(os.path.join(d, f"{i:05d}.npy"), "w+", self.w.dtype, (E,) + a.shape)
+                mm[e] = a
+            mm.flush()
+            del mm
+            n += 1
+        self.w.meta[name] = n
+        self.keys.add(name)
+
+    def finish(self, c, tied):
+        return self.w.close(c, tied)
+
+
+def convert(model_dir: str, context: int = 2048, log=print, out: str = None, dtype=np.float16) -> LlamaWeights:
+    """out: write a model directory (memory-mapped layers; for models bigger than memory) instead of
+    returning everything in memory"""
     cfg = json.load(open(os.path.join(model_dir, "config.json")))
     cfg = cfg.get("text_config", cfg)
     seq = min(int(cfg.get("max_position_embeddings", context)), context)
@@ -222,10 +275,12 @@ def convert(model_dir: str, context: int = 2048, log=print) -> LlamaWeights:
             "(the chip's integer RMSNorm has no epsilon); the difference is negligible")
     p = "model.layers.{}."
     tok_emb = st.get("model.embed_tokens.weight")
-    d: Dict[str, np.ndarray] = dict(tok_emb=tok_emb, rms_final=st.get("model.norm.weight"))
+    d = _DirSink(out, dtype) if out else _MemSink()
+    d["tok_emb"] = tok_emb
+    d["rms_final"] = st.get("model.norm.weight")
     keys = dict(rms_att="input_layernorm.weight", rms_ffn="post_attention_layernorm.weight")
     for nm, k in keys.items():
-        d[nm] = np.stack([st.get(p.format(l) + k) for l in range(L)])
+        d.stack(nm, (st.get(p.format(l) + k) for l in range(L)))
     mla = _mla_weights(cfg, st, d, L, H, sc, theta) if arch in MLA_ARCHS else _gqa_weights(st, d, L, H, KV, hd)
     moe_kw = {}
     if ds_moe:
@@ -233,7 +288,7 @@ def convert(model_dir: str, context: int = 2048, log=print) -> LlamaWeights:
         E, K = moe_kw.pop("E"), moe_kw.pop("K")
     elif arch in MLA_ARCHS:
         for nm, k in (("w1", "gate_proj"), ("w2", "down_proj"), ("w3", "up_proj")):
-            d[nm] = np.stack([st.get(p.format(l) + f"mlp.{k}.weight") for l in range(L)])
+            d.stack(nm, (st.get(p.format(l) + f"mlp.{k}.weight") for l in range(L)))
     if E and not ds_moe:
         def expert(l, e, nm):
             old = p.format(l) + f"block_sparse_moe.experts.{e}.{nm}.weight"
@@ -247,23 +302,26 @@ def convert(model_dir: str, context: int = 2048, log=print) -> LlamaWeights:
             return gu[:hid] if nm == "w1" else gu[hid:]
 
         for nm in ("w1", "w2", "w3"):
-            d[nm] = np.stack([np.stack([expert(l, e, nm) for e in range(E)]) for l in range(L)])
+            d.stack_experts(nm, range(L), E, lambda l, e, nm=nm: expert(l, e, nm))
         gate = lambda l: (st.get(p.format(l) + "block_sparse_moe.gate.weight")
                           if p.format(l) + "block_sparse_moe.gate.weight" in st else st.get(p.format(l) + "mlp.gate.weight"))
-        d["wr"] = np.stack([gate(l) for l in range(L)])
+        d.stack("wr", (gate(l) for l in range(L)))
     elif arch not in MLA_ARCHS:
         for nm, k in (("w1", "gate_proj"), ("w2", "down_proj"), ("w3", "up_proj")):
-            d[nm] = np.stack([st.get(p.format(l) + f"mlp.{k}.weight") for l in range(L)])
+            d.stack(nm, (st.get(p.format(l) + f"mlp.{k}.weight") for l in range(L)))
     tied = bool(cfg.get("tie_word_embeddings", False)) or "lm_head.weight" not in st
-    d["wcls"] = tok_emb if tied else st.get("lm_head.weight")
+    if not tied:
+        d["wcls"] = st.get("lm_head.weight")
+    elif not out:
+        d["wcls"] = tok_emb
     if sc and sc.get("rope_type", sc.get("type")) == "llama3":
         d["rope_freqs"] = llama3_inv_freq(theta, hd, sc)
     if mla.get("rope_freqs") is not None:
         d["rope_freqs"] = mla.pop("rope_freqs")
     mla.pop("rope_freqs", None)
     c = LlamaConfig(dim, hid, L, H, KV, V, seq, n_experts=E, top_k=K, rope_theta=theta, **mla, **moe_kw)
-    W = LlamaWeights(c, {k: np.ascontiguousarray(v, dtype=F32) for k, v in d.items()})
-    if not tied and not np.array_equal(W.wcls, W.tok_emb):
+    W = d.finish(c, tied)
+    if not tied:
         log("note: embedding and classifier are separate tables (tie_word_embeddings = false). "
             "The chip stores them as two int8 tables.")
     return W
@@ -271,10 +329,10 @@ def convert(model_dir: str, context: int = 2048, log=print) -> LlamaWeights:
 
 def _gqa_weights(st, d, L, H, KV, hd):
     p = "model.layers.{}."
-    d["wq"] = np.stack([_permute(st.get(p.format(l) + "self_attn.q_proj.weight"), H, hd) for l in range(L)])
-    d["wk"] = np.stack([_permute(st.get(p.format(l) + "self_attn.k_proj.weight"), KV, hd) for l in range(L)])
-    d["wv"] = np.stack([st.get(p.format(l) + "self_attn.v_proj.weight") for l in range(L)])
-    d["wo"] = np.stack([st.get(p.format(l) + "self_attn.o_proj.weight") for l in range(L)])
+    d.stack("wq", (_permute(st.get(p.format(l) + "self_attn.q_proj.weight"), H, hd) for l in range(L)))
+    d.stack("wk", (_permute(st.get(p.format(l) + "self_attn.k_proj.weight"), KV, hd) for l in range(L)))
+    d.stack("wv", (st.get(p.format(l) + "self_attn.v_proj.weight") for l in range(L)))
+    d.stack("wo", (st.get(p.format(l) + "self_attn.o_proj.weight") for l in range(L)))
     return {}
 
 
@@ -317,7 +375,7 @@ def _deepseek_moe(cfg, st, d, L, arch):
     S, mh = cfg.get("n_shared_experts") or 0, cfg["moe_intermediate_size"]
     if fd:
         for nm, k in (("dw1", "gate_proj"), ("dw2", "down_proj"), ("dw3", "up_proj")):
-            d[nm] = np.stack([st.get(p.format(l) + f"{k}.weight") for l in range(fd)])
+            d.stack(nm, (st.get(p.format(l) + f"{k}.weight") for l in range(fd)))
 
     def expert(l, e, nm):
         k = {"w1": "gate_proj", "w2": "down_proj", "w3": "up_proj"}[nm]
@@ -331,19 +389,19 @@ def _deepseek_moe(cfg, st, d, L, arch):
 
     ls = range(fd, L)
     for nm in ("w1", "w2", "w3"):
-        d[nm] = np.stack([np.stack([expert(l, e, nm) for e in range(E)]) for l in ls])
-    d["wr"] = np.stack([st.get(p.format(l) + "gate.weight") for l in ls])
+        d.stack_experts(nm, ls, E, lambda l, e, nm=nm: expert(l, e, nm))
+    d.stack("wr", (st.get(p.format(l) + "gate.weight") for l in ls))
     if S:     # one shared MLP of width S * mh = S experts of width mh (SwiGLU is separable by hidden unit)
         g = lambda l, k: st.get(p.format(l) + f"shared_experts.{k}.weight")
-        d["ws1"] = np.stack([g(l, "gate_proj").reshape(S, mh, -1) for l in ls])
-        d["ws3"] = np.stack([g(l, "up_proj").reshape(S, mh, -1) for l in ls])
-        d["ws2"] = np.stack([g(l, "down_proj").reshape(-1, S, mh).transpose(1, 0, 2) for l in ls])
+        d.stack("ws1", (g(l, "gate_proj").reshape(S, mh, -1) for l in ls))
+        d.stack("ws3", (g(l, "up_proj").reshape(S, mh, -1) for l in ls))
+        d.stack("ws2", (g(l, "down_proj").reshape(-1, S, mh).transpose(1, 0, 2) for l in ls))
     kw = dict(E=E, K=K, n_shared=S, first_dense=fd, moe_hidden=mh,
               route_scale=float(cfg.get("routed_scaling_factor") or 1.0))
     if arch == "DeepseekV3ForCausalLM":
         bk = p.format(fd) + "gate.e_score_correction_bias"
         if bk in st:
-            d["rbias"] = np.stack([st.get(p.format(l) + "gate.e_score_correction_bias") for l in ls])
+            d.stack("rbias", (st.get(p.format(l) + "gate.e_score_correction_bias") for l in ls))
         kw.update(router="sigmoid", norm_topk=bool(cfg.get("norm_topk_prob", True)),
                   n_group=int(cfg.get("n_group") or 1), topk_group=int(cfg.get("topk_group") or 1))
     return kw
@@ -355,30 +413,33 @@ def _mla_weights(cfg, st, d, L, H, sc=None, theta=10000.0):
     nd, rd, vd = cfg["qk_nope_head_dim"], cfg["qk_rope_head_dim"], cfg["v_head_dim"]
     C, ql = cfg["kv_lora_rank"], cfg.get("q_lora_rank") or 0
     inter = cfg.get("rope_interleave", True)      # True: the checkpoint's rotary rows are already in pairs
-    fix = (lambda w, g, n: w) if inter else (lambda w, g, n: _rope_rows(w, g, n, rd))
-    g = lambda l, k: st.get(p.format(l) + k)
-    if ql:
-        d["wqa"] = np.stack([g(l, "q_a_proj.weight") for l in range(L)])
-        d["q_norm"] = np.stack([g(l, "q_a_layernorm.weight") for l in range(L)])
-        d["wqb"] = np.stack([fix(g(l, "q_b_proj.weight"), H, nd) for l in range(L)])
-    else:
-        d["wqb"] = np.stack([fix(g(l, "q_proj.weight"), H, nd) for l in range(L)])
-    d["wkva"] = np.stack([fix(g(l, "kv_a_proj_with_mqa.weight"), 1, C) for l in range(L)])
-    d["kv_norm"] = np.stack([g(l, "kv_a_layernorm.weight") for l in range(L)])
-    d["wkvb"] = np.stack([g(l, "kv_b_proj.weight") for l in range(L)])
-    d["wo"] = np.stack([g(l, "o_proj.weight") for l in range(L)])
-    scale, freqs = (nd + rd) ** -0.5, None
+    scale, freqs, af = (nd + rd) ** -0.5, None, 1.0
     if sc and sc.get("rope_type", sc.get("type")) == "yarn":
         freqs, af, factor = yarn_inv_freq(theta, rd, sc, cfg.get("max_position_embeddings", 4096))
         msa = sc.get("mscale_all_dim", 0)
         if msa:
             m = 0.1 * msa * math.log(factor) + 1.0 if factor > 1 else 1.0
             scale *= m * m
+
+    def fix(w, g_, n_):
+        if not inter:
+            w = _rope_rows(w, g_, n_, rd)
         if abs(af - 1.0) > 1e-9:    # cos/sin factor: scales q_pe and k_pe, fold it into their rows
-            for k_, n_, g_ in (("wqb", nd, H), ("wkva", C, 1)):
-                w_ = d[k_].reshape(L, g_, n_ + rd, -1)
-                w_[:, :, n_:] *= F32(af)
-                d[k_] = w_.reshape(L, g_ * (n_ + rd), -1)
+            w = w.reshape(g_, n_ + rd, -1).copy()
+            w[:, n_:] *= F32(af)
+            w = w.reshape(g_ * (n_ + rd), -1)
+        return w
+    g = lambda l, k: st.get(p.format(l) + k)
+    if ql:
+        d.stack("wqa", (g(l, "q_a_proj.weight") for l in range(L)))
+        d.stack("q_norm", (g(l, "q_a_layernorm.weight") for l in range(L)))
+        d.stack("wqb", (fix(g(l, "q_b_proj.weight"), H, nd) for l in range(L)))
+    else:
+        d.stack("wqb", (fix(g(l, "q_proj.weight"), H, nd) for l in range(L)))
+    d.stack("wkva", (fix(g(l, "kv_a_proj_with_mqa.weight"), 1, C) for l in range(L)))
+    d.stack("kv_norm", (g(l, "kv_a_layernorm.weight") for l in range(L)))
+    d.stack("wkvb", (g(l, "kv_b_proj.weight") for l in range(L)))
+    d.stack("wo", (g(l, "o_proj.weight") for l in range(L)))
     return dict(q_lora=ql, kv_lora=C, rope_dim=rd, nope_dim=nd, v_dim=vd, attn_scale=scale, rope_freqs=freqs)
 
 
@@ -466,12 +527,16 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("convert", help="safetensors checkpoint folder -> hardwire .npz (+ tokenizer)")
     c.add_argument("model_dir")
-    c.add_argument("out", help="output .npz")
+    c.add_argument("out", help="output: a .npz file, or a model directory (streamed layer by layer; for big models)")
+    c.add_argument("--dtype", choices=("f16", "f32"), default="f16", help="storage of a model directory")
     c.add_argument("--tokenizer", help="also write a llama2.c-format tokenizer .bin here")
     c.add_argument("--context", type=int, default=2048, help="context length (KV cache) of the chip")
     a = ap.parse_args(argv)
-    W = convert(a.model_dir, a.context)
-    save_model(a.out, W)
+    if a.out.endswith(".npz"):
+        W = convert(a.model_dir, a.context)
+        save_model(a.out, W)
+    else:      # a model directory, written layer by layer (any size: Kimi K2 included)
+        W = convert(a.model_dir, a.context, out=a.out, dtype=np.float16 if a.dtype == "f16" else np.float32)
     c_ = W.cfg
     kind = f"{c_.n_experts} experts, top-{c_.top_k}" if c_.n_experts else "dense"
     if c_.mla:

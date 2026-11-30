@@ -5,6 +5,8 @@ The float forward pass follows llama2.c's run.c operation by operation
 """
 from __future__ import annotations
 
+import json
+import os
 import struct
 from dataclasses import dataclass
 from typing import Dict, List
@@ -175,7 +177,29 @@ def rope_freq(W, j):
 ROUTERS = ("softmax", "sigmoid")
 
 
-def save_model(path: str, W: LlamaWeights):
+def _stack_len(c, name):
+    """number of layers a per-layer tensor is stacked over"""
+    if name in ("w1", "w2", "w3", "wr", "rbias", "ws1", "ws2", "ws3") and c.n_experts:
+        return c.n_layers - c.first_dense
+    if name in ("dw1", "dw2", "dw3"):
+        return c.first_dense
+    return c.n_layers
+
+
+def save_model(path: str, W: LlamaWeights, dtype=F32):
+    """.npz file, or (any other path) a model directory of memory-mappable per-layer files"""
+    if not path.endswith(".npz"):
+        w = ModelWriter(path, dtype)
+        tied = W.wcls is W.tok_emb or np.array_equal(W.wcls, W.tok_emb)
+        for k, v in W.__dict__.items():
+            if k == "cfg" or (k == "wcls" and tied):
+                continue
+            if isinstance(v, LayerStack) or (isinstance(v, np.ndarray) and v.ndim >= 2 and k not in
+                                             ("tok_emb", "wcls", "rope_freqs") and len(v) == _stack_len(W.cfg, k)):
+                w.stack(k, (v[i] for i in range(len(v))))
+            elif isinstance(v, np.ndarray):
+                w.put(k, v)
+        return w.close(W.cfg, tied)
     c = W.cfg
     meta = np.array([c.dim, c.hidden_dim, c.n_layers, c.n_heads, c.n_kv_heads, c.vocab_size, c.seq_len,
                      c.n_experts, c.top_k, c.n_shared, int(c.rope_theta),
@@ -187,8 +211,77 @@ def save_model(path: str, W: LlamaWeights):
              **arrs)
 
 
+# ----------------------------------------------------------------------------- model directories
+# For models too big for memory (Kimi K2: 1T weights) a model is a directory: config.json plus one
+# .npy file per tensor, and per layer for per-layer tensors (wq/00003.npy). Files are memory-mapped,
+# so only the layers being worked on are read; nothing ever holds the whole model.
+
+class LayerStack:
+    """a per-layer tensor stored as one memory-mapped .npy file per layer; W.w1[l] or W.w1[l, e]"""
+
+    def __init__(self, d: str, n: int):
+        self.d, self.n = d, n
+
+    def __len__(self):
+        return self.n
+
+    def __getitem__(self, idx):
+        rest = ()
+        if isinstance(idx, tuple):
+            idx, rest = idx[0], idx[1:]
+        if idx < 0:
+            idx += self.n
+        a = np.load(os.path.join(self.d, f"{idx:05d}.npy"), mmap_mode="r")
+        return a[rest] if rest else a
+
+    @property
+    def shape(self):
+        return (self.n,) + self[0].shape
+
+
+class ModelWriter:
+    """streams a model to a directory, tensor by tensor and layer by layer"""
+
+    def __init__(self, path: str, dtype=F32):
+        self.path, self.dtype, self.meta = path, dtype, {}
+        os.makedirs(path, exist_ok=True)
+
+    def put(self, name: str, a):
+        np.save(os.path.join(self.path, name + ".npy"), np.asarray(a, self.dtype))
+        self.meta[name] = 0
+
+    def stack(self, name: str, layers):
+        d = os.path.join(self.path, name)
+        os.makedirs(d, exist_ok=True)
+        n = 0
+        for i, a in enumerate(layers):
+            np.save(os.path.join(d, f"{i:05d}.npy"), np.asarray(a, self.dtype))
+            n += 1
+        self.meta[name] = n
+
+    def close(self, cfg: "LlamaConfig", tied: bool):
+        import dataclasses
+        json.dump(dict(config=dataclasses.asdict(cfg), tied=tied, tensors=self.meta),
+                  open(os.path.join(self.path, "config.json"), "w"), indent=1)
+        return load_model(self.path)
+
+
+def _load_dir(path: str) -> LlamaWeights:
+    m = json.load(open(os.path.join(path, "config.json")))
+    cfg = LlamaConfig(**m["config"])
+    d = {}
+    for name, n in m["tensors"].items():
+        d[name] = LayerStack(os.path.join(path, name), n) if n else \
+            np.load(os.path.join(path, name + ".npy"), mmap_mode="r")
+    if m.get("tied") and "wcls" not in d:
+        d["wcls"] = d["tok_emb"]
+    return LlamaWeights(cfg, d)
+
+
 def load_model(path: str) -> LlamaWeights:
-    """llama2.c .bin, or hardwire .npz (dense or mixture of experts)"""
+    """llama2.c .bin, hardwire .npz (dense or mixture of experts), or a hardwire model directory"""
+    if os.path.isdir(path):
+        return _load_dir(path)
     if not path.endswith(".npz"):
         return load_llama2c(path)
     z = np.load(path)

@@ -5,7 +5,8 @@ Commands
   hardwire plan  MODEL [--node n5]                how many chips, how big, how fast (any size, up to 1T+)
   hardwire run   MODEL.bin TOKENIZER.bin          generate text on the simulated chip and compare
   hardwire net   MODEL.onnx|.npz -o DIR           small classifier network -> fully hardwired chip / Tiny Tapeout
-  hardwire convert HF_DIR OUT.npz [--tokenizer T.bin]   Hugging Face checkpoint -> hardwire model
+  hardwire convert HF_DIR OUT.npz|OUT_DIR [--tokenizer T.bin]   Hugging Face checkpoint -> hardwire model
+  hardwire system MODEL TOKENIZER -o DIR [--node n3 | --dies N] [--emulate]   multi-die system
 
 Run `hardwire COMMAND --help` for the options of each command.
 """
@@ -26,6 +27,8 @@ def main(argv=None):
         from .llm.run_chip import main as m
     elif cmd == "net":
         from .compile import main as m
+    elif cmd == "system":
+        from .llm.system import main as m
     elif cmd == "convert":
         from .llm.hf import main as hf_main
         return hf_main(["convert"] + rest)

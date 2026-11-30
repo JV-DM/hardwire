@@ -174,7 +174,7 @@ def from_llama2c(path, seq_len=None) -> Shape:
     W = load_model(path)
     c = W.cfg
     return Shape(os.path.basename(path), c.dim, c.n_layers, c.n_heads, c.n_kv_heads, c.hidden_dim, c.vocab_size,
-                 seq_len or c.seq_len, tied=bool(np.array_equal(W.wcls, W.tok_emb)), n_experts=c.n_experts,
+                 seq_len or c.seq_len, tied=bool(W.wcls is W.tok_emb or np.array_equal(W.wcls, W.tok_emb)), n_experts=c.n_experts,
                  top_k=c.top_k, n_shared=c.n_shared, expert_dim=c.expert_hidden if c.n_experts else 0,
                  first_dense=c.first_dense, router=c.router, norm_topk=c.norm_topk, n_group=c.n_group,
                  topk_group=c.topk_group, q_lora=c.q_lora, kv_lora=c.kv_lora,
@@ -189,7 +189,7 @@ def load_shape(spec: str, seq_len=None) -> Shape:
         return s
     if spec.endswith(".json"):
         return from_hf_config(spec, seq_len)
-    if spec.endswith(".bin") or spec.endswith(".npz"):
+    if spec.endswith(".bin") or spec.endswith(".npz") or os.path.exists(os.path.join(spec, "tok_emb.npy")):
         return from_llama2c(spec, seq_len)
     raise SystemExit(f"unknown model '{spec}': use a preset ({', '.join(PRESETS)}), a config.json or a llama2.c .bin")
 
@@ -289,7 +289,7 @@ def _cyc_parts(ops, nb, rr, pos):
             t += a // 8 + 1
         elif k == "route":        # router matvec, [group scores], top-k (k scans of E logits, 8R per cycle), k gates, divide
             ng, tkg, sig, norm = (tuple(o[4:8]) + (1, 1, 0, 1)[len(o) - 4:]) if len(o) > 4 else (1, 1, 0, 1)
-            t += (-(-a // nb)) * vec(b) + 2 + o[3] * vec(a) + o[3] + (32 if (norm or not sig) else 0)
+            t += (-(-a // nb)) * vec(b) + 2 + o[3] * vec(a) + vec(a) + o[3] + (32 if (norm or not sig) else 0)
             if ng > 1:
                 t += ng * vec(a // ng) + tkg
     return t
@@ -352,6 +352,7 @@ class Die:
     kv_bits: int
     ops: List[tuple] = field(repr=False, default_factory=list)
     group: Optional[str] = None          # expert / tensor parallel group this die belongs to
+    parts: List[tuple] = field(default_factory=list)   # (block name, None | ("experts" | "rows", lo, hi))
     group_size: int = 1
     config: Dict = field(default_factory=dict)
     area: Dict = field(default_factory=dict)
@@ -470,9 +471,10 @@ def plan(shape: Shape, node="n5", wbits=4, head_bits=8, kv_bits=12, users=1, max
         dies.append(Die(len(dies), [], 0, 0, 0))
         used.append(0.0)
 
-    def place(di, name, ops, w, rb, kb, m, grp):
+    def place(di, name, ops, w, rb, kb, m, grp, part=None):
         d = dies[di]
         d.blocks.append(name)
+        d.parts.append(part or (name, None))
         d.weights += w
         d.rom_bits += rb
         d.kv_bits += kb
@@ -514,7 +516,8 @@ def plan(shape: Shape, node="n5", wbits=4, head_bits=8, kv_bits=12, users=1, max
             else:
                 ops = [(o[0], -(-o[1] * n // units) if o[0] == "mv" else o[1], o[2]) + tuple(o[3:]) for o in b.ops]
                 label = f"{b.name} rows {start}-{start + n - 1}"
-            place(len(dies) - 1, label, ops, int(b.weights * f), int(rb * f), int(kb * f), per_unit * n, grp)
+            place(len(dies) - 1, label, ops, int(b.weights * f), int(rb * f), int(kb * f), per_unit * n, grp,
+                  (b.name, ("experts" if moe else "rows", start, start + n)))
             left -= n
             start += n
             nparts += 1
