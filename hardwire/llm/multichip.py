@@ -496,7 +496,8 @@ def plan(shape: Shape, node="n5", wbits=4, head_bits=8, kv_bits=12, users=1, max
             continue
         # split across the space left on this die plus as many new dies as needed
         moe = b.name.endswith(".moe")
-        units = shape.n_experts if moe else max(o[1] for o in b.ops if o[0] == "mv")
+        mvs = [o[1] for o in b.ops if o[0] == "mv"]
+        units = shape.n_experts if moe else max(mvs) if mvs else shape.vocab if b.head else 1
         per_unit = m / units
         grp = b.name
         left, start, nparts = units, 0, 0

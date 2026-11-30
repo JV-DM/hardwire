@@ -43,10 +43,11 @@ def unpack(word: int) -> Dict[str, int]:
     return out
 
 
-def program_cycles(im, pos: int, sels: Dict[int, List[int]] = None) -> int:
+def program_cycles(im, pos: int, sels: Dict[int, List[int]] = None, tok: int = None) -> int:
     """cycles of one token at position pos, from the program itself (matches the RTL state machine).
     sels: the experts chosen in each expert layer (ascending), needed when this die holds only part of
-    an expert layer: slots whose expert lives elsewhere cost one cycle each."""
+    an expert layer: slots whose expert lives elsewhere cost one cycle each. tok: the input token
+    (an embedding split over dies is skipped on the dies that do not hold its row)."""
     P = im.params
     R, NB, NE, TOPK = P["R"], P["NB"], P["NE"], P["TOPK"]
     RT = 8 * R
@@ -58,6 +59,9 @@ def program_cycles(im, pos: int, sels: Dict[int, List[int]] = None) -> int:
     for word, text in zip(im.prog, im.prog_text):
         f = unpack(word)
         op = f["op"]
+        if op == OP["EMBED"] and tok is not None and not (f["b"] <= tok < (f["e"] or 1 << 30)):
+            t += 1
+            continue
         if op in (OP["MATVEC"], OP["SILU"]) and f["l"] and sel is not None:
             e = sel[f["l"] - 1]
             if not (rng[0] <= e < rng[1]):
@@ -172,7 +176,7 @@ def items_from_plan(plan, c, V) -> List[list]:
         items = []
         for name, part in d.parts:
             if name in ("embedding",):
-                items.append(("embed",))
+                items.append(("embed",) if part is None else ("embed", part[1], part[2]))
             elif name in ("classifier", "embedding+classifier"):
                 lo, hi = (0, V) if part is None else part[1:]
                 items.append(("head", lo, hi, lo == 0))
@@ -190,10 +194,8 @@ def items_from_plan(plan, c, V) -> List[list]:
                 else:
                     raise SystemExit(f"{name} is split by rows across dies: not supported by the system builder")
         out.append(items)
-    if not any(it[0] == "embed" for it in out[0]):     # tied table placed with the classifier: copy it
+    if not any(it[0] == "embed" for d_ in out for it in d_):   # tied table placed with the classifier: copy it
         out[0].insert(0, ("embed",))
-        for items in out[1:]:
-            items[:] = [it for it in items if it[0] != "embed"]
     return [d for d in out if d]
 
 
@@ -314,7 +316,7 @@ def golden_system(q: IntLlama, prompt, steps, stop=1):
         lg = q.step(cur, pos, tr)
         a = int(np.argmax(lg))
         sels = {int(k[1:].split(".")[0]): list(v[-1]) for k, v in tr.items() if k.endswith(".sel")}
-        rows.append(dict(pos=pos, tok=a, best=int(lg[a]), sels=sels))
+        rows.append(dict(pos=pos, tok=a, best=int(lg[a]), sels=sels, tin=cur))
         if pos < len(prompt) - 1:
             cur = prompt[pos + 1]
         else:
@@ -329,7 +331,7 @@ def verify(q, ims, out, prompt, steps, stop=1):
     chip, dt = simulate_system(out, ims, prompt, steps, stop)
     mism = sum(1 for g, c in zip(gold, chip) if (g["tok"], g["best"]) != (c["tok"], c["best"]))
     mism += abs(len(gold) - len(chip))
-    cyc_ok = all(program_cycles(im, g["pos"], g["sels"]) == c["cycles"][k]
+    cyc_ok = all(program_cycles(im, g["pos"], g["sels"], g["tin"]) == c["cycles"][k]
                  for g, c in zip(gold, chip) for k, im in enumerate(ims))
     return dict(tokens=len(chip), mismatches=mism, cycle_model_exact=cyc_ok, sim_seconds=dt,
                 cycles_per_die=[float(np.mean([c["cycles"][k] for c in chip])) for k in range(len(ims))],
@@ -350,7 +352,7 @@ def emulate(q, ims, prompt, steps, stop=1, clock_mhz=1000.0, link_ns=0.0, log=pr
         lg = q.step(cur, pos, tr)
         a = int(np.argmax(lg))
         sels = {int(k[1:].split(".")[0]): list(v[-1]) for k, v in tr.items() if k.endswith(".sel")}
-        cyc = [program_cycles(im, pos, sels) for im in ims]
+        cyc = [program_cycles(im, pos, sels, cur) for im in ims]
         ns = sum(cyc) * 1e3 / clock_mhz + link_ns * (len(ims) - 1)
         rows.append(dict(pos=pos, tok=a, best=int(lg[a]), cycles=cyc, ns=ns))
         log(f"  token {pos}: {a} ({sum(cyc):,} cycles over {len(ims)} dies = {ns / 1e3:.1f} us on chip; "
@@ -372,7 +374,7 @@ def describe(items):
     out = []
     for it in items:
         if it[0] == "embed":
-            out.append("embedding")
+            out.append("embedding" if len(it) == 1 else f"embedding rows {it[1]}-{it[2] - 1}")
         elif it[0] == "attn":
             out.append(f"L{it[1]} attention")
         elif it[0] == "ffn":

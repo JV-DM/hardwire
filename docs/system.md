@@ -27,6 +27,7 @@ A die runs a list of work items, in order:
 | FFN of layer l | norm, dense FFN or mixture-of-experts layer, adds to the residual |
 | experts a..b of layer l | a mixture-of-experts layer can be spread over several dies, each holding a contiguous range of experts |
 | classifier rows a..b | the output layer can be spread over several dies too |
+| embedding rows a..b | a large embedding table too: the die holding the token's row writes x, the others pass it on |
 
 Between two dies travel only:
 
@@ -50,7 +51,7 @@ it received. Ties go to the lowest token id, as on a single die.
 
 `tests/test_system.py` builds systems of 3 to 5 dies. They cover dense models, Kimi-K2- and
 DeepSeek-V3-shaped models with expert layers split unevenly, a classifier split over three dies,
-dies with different engine sizes, and ternary weights. For each system it checks three things:
+an embedding split over two, dies with different engine sizes, and ternary weights. For each system it checks three things:
 
 1. **Bit-exact.** All dies are generated as separate RTL modules, wired together and simulated
    with Verilator. Every token and logit equals the integer model's.

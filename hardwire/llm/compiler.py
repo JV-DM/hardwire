@@ -94,7 +94,7 @@ def compile_llm(q: IntLlama, nb: int = 1, ap: int = 1, wpc: int = 1, ppc: int = 
     rr: activation rows (8 values each) per cycle: lanes per bank and vector width = 8 * rr.
     dry: only the program and the memory sizes (no ROM images): for emulating very large systems.
     items: the part of the model this die runs (multi-die systems, see hardwire.llm.system):
-      ("embed",), ("attn", l), ("ffn", l, lo, hi, first) (experts lo..hi-1 of an expert layer; first: the
+      ("embed",) or ("embed", lo, hi) (embedding rows lo..hi-1: other tokens pass x through), ("attn", l), ("ffn", l, lo, hi, first) (experts lo..hi-1 of an expert layer; first: the
       part that normalizes the input and runs the shared experts), ("head", lo, hi, first) (classifier rows)."""
     c, p = q.c, q.p
     mla = c.mla
@@ -317,7 +317,7 @@ def compile_llm(q: IntLlama, nb: int = 1, ap: int = 1, wpc: int = 1, ppc: int = 
     # what arrives from the previous die: residual x; with a layer or classifier split across dies
     # also the activation the next part works on (xb2 / xf) and the best logit so far
     k0 = items[0]
-    if k0[0] == "embed":
+    if k0[0] == "embed" and len(k0) == 1:
         xin = 0
     elif k0[0] == "ffn" and not k0[4]:
         xin = XIN_X | XIN_ACT
@@ -334,15 +334,19 @@ def compile_llm(q: IntLlama, nb: int = 1, ap: int = 1, wpc: int = 1, ppc: int = 
     heads = [it for it in items if it[0] == "head"]
     whole_head = heads and (heads[0][1], heads[0][2]) == (0, V)
     head_base = None
-    if any(it[0] == "embed" for it in items):
-        if tied and whole_head:          # one table serves the embedding and the classifier
+    for it in items:
+        if it[0] != "embed":
+            continue
+        elo, ehi = (it[1], it[2]) if len(it) > 1 else (0, V)
+        if tied and whole_head and (elo, ehi) == (0, V):          # one table: embedding and classifier
             head_base, wcls_rq, wcls_cw = add_matrix(q.WCLS, q.ML, np.zeros(len(q.ML), np.int64), rom=crom, lb=8)
             emb_base = head_base
         else:
-            emb_base, _, wcls_cw = add_matrix(q.EMB, q.ME, q.SE, rom=crom, lb=8)
-            del rq[-(-V // nb):]
-        emb_rq = rq_rows(q.ME, q.SE)
-        emit("EMBED", op=OP["EMBED"], w=emb_base, rq=emb_rq, n=dim, cw=wcls_cw)
+            emb_base, _, wcls_cw = add_matrix(q.EMB[elo:ehi], q.ME[elo:ehi], q.SE[elo:ehi], rom=crom, lb=8)
+            del rq[-(-(ehi - elo) // nb):]
+        emb_rq = rq_rows(q.ME[elo:ehi], q.SE[elo:ehi])
+        rng = "" if (elo, ehi) == (0, V) else f" (rows {elo}-{ehi - 1} here; other tokens pass through)"
+        emit("EMBED" + rng, op=OP["EMBED"], w=emb_base, rq=emb_rq, n=dim, cw=wcls_cw, b=elo, e=0 if ehi == V else ehi)
     for it in items:
         if it[0] == "attn":
             attention(it[1], q.layers[it[1]])

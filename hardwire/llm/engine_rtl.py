@@ -204,6 +204,9 @@ module llm_engine #(parameter MEMDIR = "./")(
     endcase
   end
   wire emb_next = (st == S_EMB) || (st == S_FETCH && f_op == @OP_EMBED@);
+  // embedding rows [b, e) on this die (e = 0: all): the token's row index on this die
+  wire [@TOKW@:0] etok = tok - f_b;
+  wire emb_here = (tok >= f_b) && (f_e == 0 || tok < f_e);
   // expert matvec (l = slot + 1): weights and requant constants of expert sel[slot]
   wire xind = (f_op == @OP_MATVEC@) && (f_l != 0);
   wire [15:0] xslot = xind ? (f_l - 1) : 16'd0;
@@ -214,9 +217,9 @@ module llm_engine #(parameter MEMDIR = "./")(
   wire xskip = (f_op == @OP_MATVEC@ || f_op == @OP_SILU@) && (f_l != 0) &&
                (sel[f_l - 1] < xlo || sel[f_l - 1] >= xhi);
   assign wrom_a = f_w + xoff_w + ni * f_cw + nwi;
-  assign crom_a = emb_next ? (f_w + (tok / NB) * f_cw + ni) : (f_w + ni * f_cw + nwi);
+  assign crom_a = emb_next ? (f_w + (etok / NB) * f_cw + ni) : (f_w + ni * f_cw + nwi);
   wire use_c = (f_mode == @MODE_LOGITS@);
-  assign rq_a = emb_next ? (f_rq + tok / NB) : (f_rq + xoff_rq + ni);
+  assign rq_a = emb_next ? (f_rq + etok / NB) : (f_rq + xoff_rq + ni);
   // gate of the expert slot: (e * rec + round) >> (RECF - GF), Q GF
   wire [63:0] gate_w = ({48'd0, egs[xslot]} * {32'd0, grec} + (64'd1 << (RECF - GF - 1))) >> (RECF - GF);
   wire signed [63:0] gate = $signed(gate_w);
@@ -258,7 +261,7 @@ module llm_engine #(parameter MEMDIR = "./")(
   end endgenerate
 
   // ---------------- vector units: R rows x 8 lanes per cycle (embedding, rmsnorm, silu*h3, rope)
-  wire [@NBW@-1:0] ebank = tok % NB;
+  wire [@NBW@-1:0] ebank = etok % NB;
   wire [23:0] erq = rq_q[ebank*24 +: 24];
   wire [8*XW-1:0] emb_row [0:R-1];
   wire [8*AB-1:0] norm_row [0:R-1];
@@ -401,7 +404,7 @@ module llm_engine #(parameter MEMDIR = "./")(
           i <= 0; wi <= 0; ss <= 0; hp <= 0; t <= 0; w <= 0;
           for (b = 0; b < NB; b = b + 1) acc[b] <= 0;
           if (f_op == @OP_ROUTE@) begin xlo <= f_b; xhi <= (f_e == 0) ? NE : f_e; end
-          if (xskip) pc <= pc + 1;
+          if (xskip || (f_op == @OP_EMBED@ && !emb_here)) pc <= pc + 1;    // not ours: next instruction
           else case (f_op)
             @OP_EMBED@:   st <= S_EMB;
             @OP_NORM@:    st <= S_N1;

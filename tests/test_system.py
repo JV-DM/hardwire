@@ -62,6 +62,10 @@ def main(model, tok):
                                                         dict(nb=8, ap=4, rr=1), dict(nb=4, ap=2, rr=2),
                                                         dict(nb=1, ap=1, rr=1)]),
           run(dsv3, tok, 5, "DeepSeek-V3-like (groups)"),
+          run(kimi, tok, [[("embed", 0, 200)], [("embed", 200, 512), ("attn", 0), ("ffn", 0, 0, None, True)],
+                          [("attn", 1), ("ffn", 1, 0, None, True), ("attn", 2), ("ffn", 2, 0, 5, True)],
+                          [("ffn", 2, 5, 8, False), ("head", 0, V, True)]],
+              "Kimi-K2-like, embedding over 2 dies"),
           run(kimi, tok, 3, "Kimi-K2-like ternary", wbits=2)]
     shutil.rmtree(d, ignore_errors=True)
     print("OK" if all(ok) else "FAIL")
