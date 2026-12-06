@@ -37,6 +37,10 @@ class LlamaConfig:
     v_dim: int = 0             # value head size
     attn_scale: float = 0.0    # softmax scale (0: 1/sqrt(nope_dim + rope_dim))
     # mixture-of-experts variants (DeepSeek-V3 / Kimi K2)
+    # sliding-window attention: per layer, how many most recent positions (the current one included)
+    # attention sees; 0 = all of them. Mistral: one window for every layer; Gemma 2/3, gpt-oss:
+    # windowed layers alternating with global ones. A windowed layer's KV cache is a ring of W entries.
+    layer_windows: tuple = ()
     first_dense: int = 0       # leading layers with a dense FFN (hidden_dim); the rest use experts
     moe_hidden: int = 0        # expert / shared-expert hidden size (0: hidden_dim)
     router: str = "softmax"    # "softmax": softmax over the top-k logits (Mixtral);
@@ -53,6 +57,15 @@ class LlamaConfig:
     @property
     def mla(self):
         return self.kv_lora > 0
+
+    def window(self, l):
+        """attention window of layer l in positions (seq_len when the layer attends to everything)"""
+        w = self.layer_windows[l] if l < len(self.layer_windows) else 0
+        return min(w, self.seq_len) if w else self.seq_len
+
+    def attn_lo(self, l, pos):
+        """first position layer l attends to when generating position pos"""
+        return max(0, pos - self.window(l) + 1)
 
     def is_moe(self, l):
         return self.n_experts > 0 and l >= self.first_dense
@@ -177,6 +190,24 @@ def rope_freq(W, j):
 ROUTERS = ("softmax", "sigmoid")
 
 
+def hf_layer_windows(cfg: dict, n_layers: int) -> tuple:
+    """per-layer attention windows from a Hugging Face config (0 = full attention): `layer_types`
+    (Mistral, Qwen, Gemma 3, gpt-oss), else `sliding_window_pattern` (every p-th layer full,
+    Gemma 2/3), else one `sliding_window` for every layer (Mistral 7B v0.1)"""
+    w = cfg.get("sliding_window") or 0
+    if not w or cfg.get("use_sliding_window") is False:
+        return ()
+    types = cfg.get("layer_types")
+    if types:
+        out = tuple(int(w) if t == "sliding_attention" else 0 for t in types[:n_layers])
+    elif cfg.get("sliding_window_pattern"):
+        p = int(cfg["sliding_window_pattern"])
+        out = tuple(0 if (l + 1) % p == 0 else int(w) for l in range(n_layers))
+    else:
+        out = (int(w),) * n_layers
+    return out if any(out) else ()
+
+
 def _stack_len(c, name):
     """number of layers a per-layer tensor is stacked over"""
     if name in ("w1", "w2", "w3", "wr", "rbias", "ws1", "ws2", "ws3") and c.n_experts:
@@ -207,6 +238,8 @@ def save_model(path: str, W: LlamaWeights, dtype=F32):
                      c.first_dense, c.moe_hidden, ROUTERS.index(c.router), int(c.norm_topk), c.n_group,
                      c.topk_group], np.int64)
     arrs = {k: v for k, v in W.__dict__.items() if isinstance(v, np.ndarray)}
+    if any(c.layer_windows):
+        arrs["__win__"] = np.array(c.layer_windows, np.int64)
     np.savez(path, __cfg__=meta, __cfgf__=np.array([c.rope_theta, c.attn_scale, c.route_scale], np.float64),
              **arrs)
 
@@ -269,6 +302,7 @@ class ModelWriter:
 def _load_dir(path: str) -> LlamaWeights:
     m = json.load(open(os.path.join(path, "config.json")))
     cfg = LlamaConfig(**m["config"])
+    cfg.layer_windows = tuple(cfg.layer_windows)
     d = {}
     for name, n in m["tensors"].items():
         d[name] = LayerStack(os.path.join(path, name), n) if n else \
@@ -293,12 +327,14 @@ def load_model(path: str) -> LlamaWeights:
     if len(m) > 21:
         cfg.first_dense, cfg.moe_hidden = m[16], m[17]
         cfg.router, cfg.norm_topk, cfg.n_group, cfg.topk_group = ROUTERS[m[18]], bool(m[19]), m[20], m[21]
+    if "__win__" in z.files:
+        cfg.layer_windows = tuple(int(v) for v in z["__win__"])
     if "__cfgf__" in z.files:
         f = [float(v) for v in z["__cfgf__"]]
         cfg.rope_theta, cfg.attn_scale = f[:2]
         if len(f) > 2:
             cfg.route_scale = f[2]
-    return LlamaWeights(cfg, {k: z[k].astype(F32) for k in z.files if not k.startswith("__cfg")})
+    return LlamaWeights(cfg, {k: z[k].astype(F32) for k in z.files if not k.startswith("__")})
 
 
 def upcycle(W: LlamaWeights, n_experts=8, top_k=2, noise=0.02, seed=0) -> LlamaWeights:
@@ -483,11 +519,12 @@ class FloatLlama:
             for h in range(c.n_heads):
                 qh = q[h * hs:(h + 1) * hs]
                 kvh = (h // c.kv_mul) * hs
-                K = self.kc[l, :pos + 1, kvh:kvh + hs]
+                lo = c.attn_lo(l, pos)
+                K = self.kc[l, lo:pos + 1, kvh:kvh + hs]
                 sc = (K @ qh) / F32(np.sqrt(F32(hs)))
                 sc = np.exp(sc - sc.max())
                 sc = sc / sc.sum()
-                att_out[h * hs:(h + 1) * hs] = sc @ self.vc[l, :pos + 1, kvh:kvh + hs]
+                att_out[h * hs:(h + 1) * hs] = sc @ self.vc[l, lo:pos + 1, kvh:kvh + hs]
             if tr is not None:
                 tr.setdefault(f"L{l}.xb", []).append(xb.copy())
                 tr.setdefault(f"L{l}.q", []).append(q.copy())
@@ -549,7 +586,7 @@ class FloatLlama:
         kpe = self._rope(kva[C:], pos)
         self.kc[l, pos, :C], self.kc[l, pos, C:] = ckv, kpe
         wkvb = W.wkvb[l].reshape(H, nd + vd, C)
-        K = self.kc[l, :pos + 1]
+        K = self.kc[l, c.attn_lo(l, pos):pos + 1]
         qc, qpe, vo = np.zeros((H, C), F32), np.zeros((H, rd), F32), np.zeros((H, vd), F32)
         for h in range(H):
             qc[h] = wkvb[h, :nd].T @ q[h, :nd]

@@ -169,7 +169,7 @@ def main(argv=None):
     if a.context:
         cfg.seq_len = min(a.context, cfg.seq_len)
     # the planner's per-op model covers experts, latent attention and a separate classifier table
-    exact_ops = cfg.moe or cfg.mla or not np.array_equal(Wm.wcls, Wm.tok_emb)
+    exact_ops = cfg.moe or cfg.mla or any(cfg.layer_windows) or not np.array_equal(Wm.wcls, Wm.tok_emb)
     shape = M.load_shape(a.model, cfg.seq_len) if exact_ops else None
     del Wm
     if a.banks is None or a.heads is None:

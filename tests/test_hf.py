@@ -43,9 +43,9 @@ def make(kind, path, dtype=torch.float32, **kw):
     torch.manual_seed(hash(path) % 1000)
     args = dict(BASE, **kw)
     cfg = {"llama": T.LlamaConfig, "mistral": T.MistralConfig, "mixtral": T.MixtralConfig,
-           "deepseek_v3": T.DeepseekV3Config}[kind](**args)
+           "deepseek_v3": T.DeepseekV3Config, "ministral": T.MinistralConfig}[kind](**args)
     m = {"llama": T.LlamaForCausalLM, "mistral": T.MistralForCausalLM, "mixtral": T.MixtralForCausalLM,
-         "deepseek_v3": T.DeepseekV3ForCausalLM}[kind](cfg)
+         "deepseek_v3": T.DeepseekV3ForCausalLM, "ministral": T.MinistralForCausalLM}[kind](cfg)
     with torch.no_grad():                       # larger weights than the default init: sharper logits
         for p in m.parameters():
             if p.dim() > 1:
@@ -170,6 +170,13 @@ def main(tok=None):
              ("llama", dict(rope_theta=500000.0, rope_scaling=dict(rope_type="llama3", factor=8.0, low_freq_factor=1.0,
               high_freq_factor=4.0, original_max_position_embeddings=8)), torch.float32, "Llama 3 scaled rope, untied"),
              ("mistral", dict(sliding_window=4096), torch.float32, "Mistral"),
+             ("mistral", dict(sliding_window=8, tie_word_embeddings=True), torch.float32,
+              "Mistral, sliding window 8 (16-token test sequence)"),
+             ("ministral", dict(head_dim=16, sliding_window=8, layer_types=["sliding_attention", "full_attention"],
+                                tie_word_embeddings=True), torch.float32,
+              "Ministral, alternating window-8 / full layers"),
+             ("mixtral", dict(num_local_experts=4, num_experts_per_tok=2, sliding_window=8, tie_word_embeddings=True),
+              torch.float32, "Mixtral, sliding window 8"),
              ("mixtral", dict(num_local_experts=4, num_experts_per_tok=2, tie_word_embeddings=True), torch.float32,
               "Mixtral 4 experts top-2, tied"),
              ("llama", dict(tie_word_embeddings=True), torch.bfloat16, "Llama, bf16 checkpoint"),
@@ -219,7 +226,9 @@ def main(tok=None):
                       "DeepSeek-V3 latent attention, no q compression, rotate_half rope, untied",
                       "Kimi K2 shape: dense layer + routed experts, YaRN",
                       "DeepSeek-V3 shape: group-limited routing, YaRN with mscale",
-                      "Kimi K2 shape, fp8 block-scaled checkpoint"):
+                      "Kimi K2 shape, fp8 block-scaled checkpoint",
+                      "Mistral, sliding window 8 (16-token test sequence)",
+                      "Ministral, alternating window-8 / full layers"):
             out = tempfile.mkdtemp(prefix="hfchip_")
             W, Tk, q, im = build(conv[label], tok, out, Params(), nb=4, ap=2)
             gold = golden_run(q, [1], 8)

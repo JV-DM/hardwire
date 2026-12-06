@@ -78,7 +78,7 @@ simulates the whole chip in software, which is slow for anything beyond a few mi
 | family | `architectures` in config.json | notes |
 |---|---|---|
 | Llama 1/2/3 | `LlamaForCausalLM` | Llama 3 rotary scaling included |
-| Mistral | `MistralForCausalLM` | sliding-window attention must be at least `--context` |
+| Mistral, Ministral | `MistralForCausalLM`, `MinistralForCausalLM` | sliding-window attention: one window for every layer, or windowed and full layers alternating (`layer_types`); windows must be multiples of 8 |
 | Mixtral | `MixtralForCausalLM` | mixture of experts |
 | TinyLlama, SmolLM, OpenLLaMA, … | `LlamaForCausalLM` | anything that is a plain Llama |
 | DeepSeek-V3, Kimi K2 | `DeepseekV3ForCausalLM` | multi-head latent attention (with or without query compression), leading dense layers, routed experts with sigmoid scores + selection bias, group-limited top-k, routed scaling factor, shared experts, YaRN rotary; fp8 block-scaled checkpoints are read directly |
@@ -94,12 +94,11 @@ The converter stops with a message instead of producing a chip that computes som
 | Qwen2, Qwen2.5 | biases on the query/key/value projections, which the engine has no wiring for |
 | Qwen2-MoE | the same biases, plus a gated shared expert |
 | Qwen3 | an extra normalisation on queries and keys |
-| Gemma, Gemma 2 | GeGLU activation and a different RMSNorm; Gemma 2 adds logit soft-capping and alternating sliding-window layers |
+| Gemma, Gemma 2 | GeGLU activation and a different RMSNorm; Gemma 2 adds logit soft-capping (its sliding windows themselves are supported) |
 | Phi | LayerNorm, biases and rotary on only part of each head |
 | any model with `attention_bias` or `mlp_bias` | biases are not supported |
 | activation other than SiLU | the chip's feed-forward block is SwiGLU |
 | other rotary scalings (`linear`, `dynamic`, …) | plain and Llama 3 rotary; YaRN for latent-attention models |
-| Mistral with `sliding_window` below `--context` | the chip attends to the whole context; lower `--context` or use a model without the window |
 | PyTorch `.bin` checkpoints | only safetensors is read; most models on the Hub ship both |
 
 ## Limits to know about

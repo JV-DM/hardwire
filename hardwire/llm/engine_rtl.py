@@ -349,9 +349,17 @@ module llm_engine #(parameter MEMDIR = "./")(
   wire [24:0] rnew = rsqrom[mm[MANT-1:0]] >> (ee >> 1);
   // ---------------- KV cache: one word per (layer, group of PPC positions), all KV heads,
   //                  written per 8-lane slice: slice = (pos % PPC) * KSL + i
-  assign kv_a = (st == S_KV) ? (f_l * SEQG + pos / PPC) : (f_l * SEQG + t);
+  //                  each attention layer owns a ring of KWIN positions (its sliding window, or the
+  //                  whole context) at word KBASE: position p lives in slot p % KWIN, so a window
+  //                  costs only W positions of memory however long the text gets
+@KVFUNCS@
+  wire [31:0] kwin = kvwin(f_l);
+  wire [31:0] kbase = kvbase(f_l);
+  wire [31:0] kslot = pos % kwin;
+  wire [31:0] lastp = (pos < kwin) ? pos : kwin - 1;     // slots 0..lastp hold the attended positions
+  assign kv_a = (st == S_KV) ? (kbase + kslot / PPC) : (kbase + t);
   assign kv_we = (st == S_KV);
-  assign kv_sl = (pos % PPC) * KSL + i;
+  assign kv_sl = (kslot % PPC) * KSL + i;
   assign k_d = rowa;
   assign v_d = rowb;
 
@@ -376,7 +384,7 @@ module llm_engine #(parameter MEMDIR = "./")(
       end
       assign scnew[ga*PPC + gp] = sacc[ga*PPC + gp] + part;
       assign sc_d[(ga*PPC + gp)*32 +: 32] = scnew[ga*PPC + gp];
-      wire valid = (t * PPC + gp) <= pos;
+      wire valid = (t * PPC + gp) <= lastp;
       wire signed [31:0] dsc = smax[ga] - $signed(sc_q[(ga*PPC + gp)*32 +: 32]);
       wire [63:0] uu = ($signed({32'd0, dsc}) * $signed({1'b0, f_M})) >>> f_S;
       wire [63:0] ip = uu >> UF;
@@ -385,7 +393,7 @@ module llm_engine #(parameter MEMDIR = "./")(
   end endgenerate
   assign sc_a = t;
   assign sc_we = (st == S_A1) && (w + WPC >= HW);
-  wire last_group = (t + 1) * PPC > pos;
+  wire last_group = (t + 1) * PPC > lastp;
 
   // ------------------------------------------------------------------ control
   always @(posedge clk or negedge rst_n) begin
@@ -599,7 +607,7 @@ module llm_engine #(parameter MEMDIR = "./")(
             tmax = smax[a];
             for (b = 0; b < PPC; b = b + 1) begin
               if (w + WPC >= HW) begin
-                if ((t * PPC + b) <= pos && scnew[a*PPC + b] > tmax) tmax = scnew[a*PPC + b];
+                if ((t * PPC + b) <= lastp && scnew[a*PPC + b] > tmax) tmax = scnew[a*PPC + b];
                 sacc[a*PPC + b] <= 0;
               end else sacc[a*PPC + b] <= scnew[a*PPC + b];
             end
@@ -708,9 +716,9 @@ module llm_mems #(parameter MEMDIR = "./")(
   reg [15:0] silurom [0:@N_SILU@-1];
   reg [4*16-1:0] cosrom [0:@SEQ@*@RHS@/8-1];
   reg [4*16-1:0] sinrom [0:@SEQ@*@RHS@/8-1];
-  reg [@PPC@*@KVD@*@AB@-1:0] kc [0:@NL@*@SEQ@/@PPC@-1];
+  reg [@PPC@*@KVD@*@AB@-1:0] kc [0:@KVG@-1];
   // latent attention (VFK = 1): values are read from the key cache, no value cache
-  reg [@PPC@*@KVD@*@AB@-1:0] vc [0:(@VFK@ ? 1 : @NL@*@SEQ@/@PPC@)-1];
+  reg [@PPC@*@KVD@*@AB@-1:0] vc [0:(@VFK@ ? 1 : @KVG@)-1];
   reg [@AP@*@PPC@*32-1:0] scb [0:@SEQ@/@PPC@-1];
   initial begin
     if (@N_W@ > 0) $readmemh({MEMDIR, "wrom.hex"}, wrom);
@@ -791,11 +799,18 @@ def gen_engine(params) -> str:
     rep.setdefault("AOUT", params["lay"]["xf"])
     for k_, v_ in dict(RSIG=0, RNORM=1, NGRP=1, TKG=1, N_RB=1).items():
         rep.setdefault(k_, v_)
+    kvw = params.get("KVW") or [params["SEQ"]] * params["NL"]
+    kvb = params.get("KVB") or [i * params["SEQ"] // params["PPC"] for i in range(len(kvw))]
+    rep.setdefault("KVG", sum(w // params["PPC"] for w in kvw))
+    cases = lambda nm, vals: (f"  function [31:0] {nm}(input [7:0] l);\n    case (l)\n"
+                              + "".join(f"      {i}: {nm} = {v};\n" for i, v in enumerate(vals))
+                              + f"      default: {nm} = {vals[0]};\n    endcase\n  endfunction\n")
+    rep["KVFUNCS"] = cases("kvwin", kvw) + cases("kvbase", kvb)
     for nm, v in params["lay"].items():
         rep[f"L_{nm.upper()}"] = v
     bl = lambda n: max(1, (int(n) - 1).bit_length())
     rep.update(WAW=bl(max(params["N_W"], 1)), CAW=bl(params["N_C"]), RQAW=bl(params["N_RQ"]),
-               KVAW=bl(params["NL"] * params["SEQ"] // params["PPC"]), SCAW=bl(params["SEQ"] // params["PPC"]),
+               KVAW=bl(rep["KVG"]), SCAW=bl(params["SEQ"] // params["PPC"]),
                SLAW=bl(params["N_SILU"]), ROAW=bl(params["SEQ"] * params.get("RHS", params["HS"]) // 8),
                KSLW=bl(params["KSL"] * params["PPC"]), NBW=bl(params["NB"]), N_WM=max(params["N_W"], 1))
     rep.update(TOKW=max(1, (params["VOCAB"] - 1).bit_length()), POSW=max(1, (params["SEQ"] - 1).bit_length()),

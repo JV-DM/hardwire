@@ -107,6 +107,18 @@ weights).
 
 All experts are in the weight ROM; only the chosen ones are read for a token.
 
+### Sliding-window attention (Mistral, Ministral, Gemma-style local / global layers)
+
+Each attention layer can have its own window W: it attends to the last W positions only. On the
+chip, that layer's KV cache is a ring of W positions (position p is stored in slot p mod W), so its
+memory and its attention time stop growing once W tokens have been seen; full-attention layers keep
+the whole context. Because the attention unit sums scores and values exactly, scanning the ring in
+slot order gives the same result as scanning in time order. `tests/test_window.py` runs windowed
+and mixed local / global models, latent attention with windows, the mask ROM and a 3-die system,
+for 40 tokens so every ring wraps several times: bit-exact, with exact cycle models.
+`tests/test_hf.py` checks Mistral, Ministral and Mixtral checkpoints with an 8-token window against
+`transformers` on a 16-token sequence.
+
 ### Multi-head latent attention (DeepSeek-V3, Kimi K2)
 
 MLA caches one small latent vector per token instead of a key and a value per head: for

@@ -6,7 +6,8 @@ MODEL_DIR is a local copy of a Hugging Face model (config.json + *.safetensors, 
 sharded with model.safetensors.index.json), for example from
 `huggingface-cli download TinyLlama/TinyLlama-1.1B-Chat-v1.0 --local-dir tinyllama`.
 
-Supported: LlamaForCausalLM (Llama 2 / 3 / 3.1 / 3.2, TinyLlama, SmolLM), MistralForCausalLM,
+Supported: LlamaForCausalLM (Llama 2 / 3 / 3.1 / 3.2, TinyLlama, SmolLM), MistralForCausalLM and
+MinistralForCausalLM (sliding-window attention, one window or alternating local / full layers),
 MixtralForCausalLM, and DeepseekV3ForCausalLM / DeepseekV2ForCausalLM (multi-head latent attention)
 when every layer has a dense FFN. Everything else is refused with the reason (see REFUSED).
 
@@ -36,12 +37,12 @@ from typing import Dict, List
 
 import numpy as np
 
-from .model import LlamaConfig, LlamaWeights, save_model
+from .model import LlamaConfig, LlamaWeights, hf_layer_windows, save_model
 
 F32 = np.float32
 
 MLA_ARCHS = ("DeepseekV3ForCausalLM", "DeepseekV2ForCausalLM")
-SUPPORTED = ("LlamaForCausalLM", "MistralForCausalLM", "MixtralForCausalLM") + MLA_ARCHS
+SUPPORTED = ("LlamaForCausalLM", "MistralForCausalLM", "MinistralForCausalLM", "MixtralForCausalLM") + MLA_ARCHS
 # DeepSeek-V3 and Kimi K2 (architecture DeepseekV3ForCausalLM): latent attention, leading dense layers,
 # routed experts with sigmoid scores + selection bias, group-limited top-k, routed scaling factor
 MLA_MOE_REASON = ("the engine's softmax router equals a softmax over all experts only when the k gates are "
@@ -51,7 +52,7 @@ REFUSED = {
     "Qwen2MoeForCausalLM": "q/k/v biases and a sigmoid-gated shared expert",
     "Qwen3ForCausalLM": "q/k normalization inside attention",
     "GemmaForCausalLM": "GeGLU activation and (1 + w) RMSNorm",
-    "Gemma2ForCausalLM": "GeGLU, logit soft-capping and alternating sliding-window layers",
+    "Gemma2ForCausalLM": "GeGLU activation, (1 + w) RMSNorm and logit soft-capping",
     "PhiForCausalLM": "LayerNorm, biases and partial rotary embeddings",
 }
 
@@ -190,9 +191,9 @@ def check_config(cfg: dict, context: int):
     kind = sc.get("rope_type", sc.get("type")) if sc else None
     if kind not in ("llama3", "default", None) and not (kind == "yarn" and arch in MLA_ARCHS):
         raise SystemExit(f"rope scaling '{kind}' is not supported (llama3; yarn for latent attention)")
-    sw = cfg.get("sliding_window")
-    if sw and sw < context:
-        raise SystemExit(f"sliding window {sw} < context {context}: use --context {sw} or less")
+    for w in hf_layer_windows(cfg, cfg["num_hidden_layers"]):
+        if w and w < context and w % 8:
+            raise SystemExit(f"sliding window {w} must be a multiple of 8")
     return arch, hd, theta, sc
 
 
@@ -320,6 +321,10 @@ def convert(model_dir: str, context: int = 2048, log=print, out: str = None, dty
         d["rope_freqs"] = mla.pop("rope_freqs")
     mla.pop("rope_freqs", None)
     c = LlamaConfig(dim, hid, L, H, KV, V, seq, n_experts=E, top_k=K, rope_theta=theta, **mla, **moe_kw)
+    # sliding-window attention (Mistral, Ministral, Mixtral): windows shorter than the context only
+    c.layer_windows = tuple(w if w and w < seq else 0 for w in hf_layer_windows(cfg, L))
+    if not any(c.layer_windows):
+        c.layer_windows = ()
     W = d.finish(c, tied)
     if not tied:
         log("note: embedding and classifier are separate tables (tie_word_embeddings = false). "

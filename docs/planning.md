@@ -33,6 +33,8 @@ hardwire plan MODEL [--node n5] [--wbits 4] [--context 4096] [--users 1] [-o pla
 | `--wafer` | wafer-scale: put every region on one 300 mm wafer (see below) | off |
 | `--defect-density` | defects per cm² for the wafer yield estimate | node's |
 | `-o DIR` | write `plan.md`, `plan.json` (and `wafer.svg` with `--wafer`) | |
+| `--window W` | what-if: sliding-window attention of W positions (only valid for a model trained with it; models that have windows bring their own) | off |
+| `--global-every K` | with `--window`: every K-th layer keeps full attention (Gemma 3: 6, gpt-oss: 2) | 0 (all windowed) |
 
 ## Example: Kimi K2 (1 trillion parameters)
 
@@ -48,6 +50,24 @@ hardwire plan kimi-k2 --node n3 --wbits 2 --context 4096 --users 16
 | Total with 16 users | about 36,500 tokens/s (ceiling about 64,700 when every die is busy) |
 
 The same model with int4 weights on 5 nm needs 77 dies; Llama-3.1-8B on 7 nm needs 2.
+
+## Long context with sliding windows
+
+A layer with a sliding window attends only to the last W positions, so its KV cache is a ring of W
+entries whatever the context length, and its attention work per token stops growing at W. Models
+built this way keep a few full-attention layers for long-range recall (Gemma 3: one in six;
+gpt-oss: every other layer). For a 1M-token context this is the difference between the KV cache
+dominating the silicon and being a small part of it. Kimi K2 itself has no windows, so this is a
+what-if for a model of the same size trained with them (ternary, 3 nm, one user):
+
+| attention | dies | silicon | tokens/s | power (1 user) |
+|---|---|---|---|---|
+| full attention in every layer | 62 | 47,471 mm² | 508 | 428 W |
+| 4,096-token windows, every 6th layer full | 40 | 24,896 mm² | 1,440 | 225 W |
+
+```bash
+hardwire plan kimi-k2 --node n3 --wbits 2 --context 1048576 --window 4096 --global-every 6
+```
 
 ## Wafer-scale: the whole model on one wafer
 

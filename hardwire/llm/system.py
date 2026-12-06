@@ -88,7 +88,9 @@ def program_cycles(im, pos: int, sels: Dict[int, List[int]] = None, tok: int = N
         elif op == OP["KVSTORE"]:
             t += P["KSL"]
         elif op == OP["ATTN"]:
-            t += NPASS * (2 * -(-AP * HW // R) + 2 * (pos // PPC + 1) * -(-HW // WPC) + 32)
+            kvw = P.get("KVW") or [P["SEQ"]]
+            n = min(pos + 1, kvw[f["l"]] if f["l"] < len(kvw) else kvw[0])    # positions in this layer's window
+            t += NPASS * (2 * -(-AP * HW // R) + 2 * -(-n // PPC) * -(-HW // WPC) + 32)
         elif op == OP["END"]:
             t += 2
     return t

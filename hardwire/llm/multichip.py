@@ -105,6 +105,12 @@ class Shape:
     rope_dim: int = 0
     nope_dim: int = 0
     v_dim: int = 0
+    # sliding-window attention: per-layer window in positions (0 or missing = full attention)
+    layer_windows: tuple = ()
+
+    def window(self, layer):
+        w = self.layer_windows[layer] if layer < len(self.layer_windows) else 0
+        return min(w, self.seq_len) if w else self.seq_len
 
     @property
     def hd(self):
@@ -161,6 +167,8 @@ def from_hf_config(path_or_dict, seq_len=None) -> Shape:
             s.router = "sigmoid"
             s.norm_topk = bool(g("norm_topk_prob", True))
             s.n_group, s.topk_group = g("n_group") or 1, g("topk_group") or 1
+    from .model import hf_layer_windows
+    s.layer_windows = hf_layer_windows(c, s.n_layers)
     if g("kv_lora_rank"):
         s.q_lora, s.kv_lora = g("q_lora_rank") or 0, g("kv_lora_rank")
         s.rope_dim, s.nope_dim, s.v_dim = g("qk_rope_head_dim"), g("qk_nope_head_dim"), g("v_head_dim")
@@ -178,7 +186,7 @@ def from_llama2c(path, seq_len=None) -> Shape:
                  top_k=c.top_k, n_shared=c.n_shared, expert_dim=c.expert_hidden if c.n_experts else 0,
                  first_dense=c.first_dense, router=c.router, norm_topk=c.norm_topk, n_group=c.n_group,
                  topk_group=c.topk_group, q_lora=c.q_lora, kv_lora=c.kv_lora,
-                 rope_dim=c.rope_dim, nope_dim=c.nope_dim, v_dim=c.v_dim)
+                 rope_dim=c.rope_dim, nope_dim=c.nope_dim, v_dim=c.v_dim, layer_windows=tuple(c.layer_windows))
 
 
 def load_shape(spec: str, seq_len=None) -> Shape:
@@ -195,7 +203,8 @@ def load_shape(spec: str, seq_len=None) -> Shape:
 
 
 # ------------------------------------------------------------------ blocks of work
-# An op is (kind, a, b): "mv" rows x cols matvec, "norm" n, "vec" n, "kv" n, "attn" (heads, qk, v).
+# An op is (kind, a, b): "mv" rows x cols matvec, "norm" n, "vec" n, "kv" (n, 0, window),
+# "attn" (heads, qk, v, window): a window W limits attention and the KV cache to the last W positions.
 @dataclass
 class Block:
     """A piece of the model that one die (or a group of dies) holds."""
@@ -204,6 +213,7 @@ class Block:
     weights: int                         # stored weights
     ops: List[tuple]                     # per-token work of this block (active part only)
     kv_values: int = 0                   # KV-cache values per token of context
+    window: int = 0                      # attention window (positions kept in the KV cache; 0 = all)
     head: bool = False                   # embedding / classifier (stored at head_bits)
     part: str = ""                       # "experts 0-95" etc. when split
 
@@ -221,15 +231,15 @@ def _attn_ops(s: Shape, l: int):
             w += s.q_lora * d
         ops += [("mv", H * nd, src), ("mv", H * rd, src)] + [("mv", C, nd)] * H
         ops += [("mv", C + rd, d), ("norm", C, 0)] + [("vec", rd, 0)] * (H + 1)
-        ops += [("kv", C + rd, 0), ("attn", H, C + rd, C + rd)] + [("mv", vd, C)] * H + [("mv", d, H * vd)]
+        ops += [("kv", C + rd, 0, s.window(l)), ("attn", H, C + rd, C + rd, s.window(l))] + [("mv", vd, C)] * H + [("mv", d, H * vd)]
         kva = C + rd
         w += H * (nd + rd) * src + kva * d + H * (nd + vd) * C + d * H * vd
-        return Block(f"L{l}.attn", l, w, ops, kv_values=kva)
+        return Block(f"L{l}.attn", l, w, ops, kv_values=kva, window=s.window(l))
     kv = s.n_kv_heads * hd
     ops = [("norm", d, 0), ("mv", H * hd, d), ("mv", kv, d), ("mv", kv, d), ("vec", H * hd, 0), ("vec", kv, 0),
-           ("kv", kv, 0), ("attn", H, hd, hd), ("mv", d, H * hd)]
+           ("kv", kv, 0, s.window(l)), ("attn", H, hd, hd, s.window(l)), ("mv", d, H * hd)]
     w = H * hd * d * 2 + kv * d * 2
-    return Block(f"L{l}.attn", l, w, ops, kv_values=2 * kv)
+    return Block(f"L{l}.attn", l, w, ops, kv_values=2 * kv, window=s.window(l))
 
 
 def _ffn_ops(hid, d):
@@ -302,10 +312,11 @@ def _attn_cycles(ops, ap, wpc, ppc, pos, rr=1):
         if o[0] != "attn":
             continue
         H, qk, v = o[1], o[2], o[3]
+        n = min(pos + 1, o[4]) if len(o) > 4 and o[4] else pos + 1      # positions in the window
         apx = math.gcd(ap, H)
         npass = H // apx
         qw, vw = -(-qk // 8), -(-v // 8)
-        t += npass * (-(-apx * qw // rr) + (pos // ppc + 1) * (-(-qw // wpc) + -(-vw // wpc)) + 32
+        t += npass * (-(-apx * qw // rr) + -(-n // ppc) * (-(-qw // wpc) + -(-vw // wpc)) + 32
                       + -(-apx * vw // rr)) + 1
     return t
 
@@ -321,9 +332,11 @@ def op_work(ops, pos, lane_bits, kv_bits, head=False):
             rom += n * lane_bits
         elif k == "attn":
             H, qk, v = o[1], o[2], o[3]
-            mac += H * (pos + 1) * (qk + v)
-        elif k == "kv":
-            kv += o[1] * (pos + 1) * kv_bits
+            n = min(pos + 1, o[4]) if len(o) > 4 and o[4] else pos + 1
+            mac += H * n * (qk + v)
+        elif k == "kv":        # ("kv", values per position, 0, window): the cache read for one token
+            n = min(pos + 1, o[3]) if len(o) > 3 and o[3] else pos + 1
+            kv += o[1] * n * kv_bits
         elif k == "norm":
             vec += 2 * o[1]
         else:
@@ -457,7 +470,7 @@ def plan(shape: Shape, node="n5", wbits=4, head_bits=8, kv_bits=12, users=1, max
 
     def mem_um2(b: Block, frac=1.0):
         bits = b.weights * (head_bits if b.head else lane) * frac
-        kv = b.kv_values * shape.seq_len * kv_bits * users * frac
+        kv = b.kv_values * min(shape.seq_len, b.window or shape.seq_len) * kv_bits * users * frac
         return bits * N["rom"] + kv * N["sram"], int(bits), int(kv)
 
     # ---- pack work items into dies, filling each die before opening the next.
@@ -786,8 +799,15 @@ def main(argv=None):
     ap.add_argument("--wafer", action="store_true", help="wafer-scale: all regions on one 300 mm wafer")
     ap.add_argument("--defect-density", type=float, default=None, help="defects per cm² for the yield estimate")
     ap.add_argument("-o", "--out", default=None, help="write plan.md and plan.json to this folder")
+    ap.add_argument("--window", type=int, default=None,
+                    help="what-if: sliding-window attention of this many positions (the model must be trained for it)")
+    ap.add_argument("--global-every", type=int, default=0,
+                    help="with --window: every k-th layer keeps full attention (Gemma 3: 6, gpt-oss: 2)")
     a = ap.parse_args(argv)
     s = load_shape(a.model, a.context)
+    if a.window:
+        k = a.global_every
+        s.layer_windows = tuple(0 if k and (l + 1) % k == 0 else a.window for l in range(s.n_layers))
     p = plan(s, a.node, a.wbits, a.head_bits, a.kv_bits, a.users, a.max_die, a.link, a.logic_fraction, a.clock_mhz,
              a.objective, wafer=a.wafer, defect_density=a.defect_density)
     md = report_md(p)

@@ -364,10 +364,17 @@ def compile_llm(q: IntLlama, nb: int = 1, ap: int = 1, wpc: int = 1, ppc: int = 
                  rq=wcls_rq, n=hi - lo, cw=wcls_cw, mode=MODE["LOGITS"], e=lo, b=0 if first else 1)
     emit("END", op=OP["END"])
     n_attn = max(len(kvl), 1)
+    # KV cache: each attention layer on this die gets a ring of W positions (W = its window, or
+    # the whole context), stored as ceil(W / ppc) words starting at word KVB[i]
+    kvw = [c.window(l) for l in sorted(kvl, key=kvl.get)] or [c.seq_len]
+    for l, w_ in zip(sorted(kvl, key=kvl.get), kvw):
+        assert w_ % ppc == 0, f"layer {l}: attention window {w_} must be a multiple of ppc={ppc}"
+    kvb = [sum(w_ // ppc for w_ in kvw[:i]) for i in range(len(kvw))]
+    kv_words = sum(w_ // ppc for w_ in kvw)
 
     hs = HSK
     params = dict(AB=AB, XW=p.XW, FX=p.FX, RL=p.RL, MANT=p.MANT, NT=p.NT, ROPE_F=p.ROPE_F, UF=p.UF,
-                  EXPF=p.EXPF, RECF=p.RECF, DIM=dim, KVD=kv, HID=hid, NL=n_attn, NH=c.n_heads,
+                  EXPF=p.EXPF, RECF=p.RECF, DIM=dim, KVD=kv, HID=hid, NL=n_attn, KVW=kvw, KVB=kvb, KVG=kv_words, NH=c.n_heads,
                   NKVH=1 if mla else c.n_kv_heads, KVMUL=c.n_heads if mla else c.kv_mul, HS=hs, SEQ=c.seq_len, VOCAB=c.vocab_size,
                   DIVM=q.DIVM, DIVS=q.DIVS, EPS=q.EPS, SLSH=q.SLSH, AOFF=q.AOFF, N_ACT=n_act,
                   N_PROG=len(prog), N_W=len(wrom), N_RQ=len(rq), N_NC=(-(-len(nc) // 8) + rr) * 8, N_SILU=len(silu),
@@ -384,7 +391,7 @@ def compile_llm(q: IntLlama, nb: int = 1, ap: int = 1, wpc: int = 1, ppc: int = 
     stats = dict(weight_rom_bits=(len(wrom) * 8 * WBL + len(crom) * 64) * nb * rr, rq_rom_bits=len(rq) * 24 * nb, nc_bits=len(nc) * 16,
                  silu_bits=len(silu) * 16, rsq_bits=len(rsq) * 25, exp_bits=len(exp2) * 16,
                  rope_bits=2 * len(cos) * 16, prog_bits=len(prog) * IW,
-                 kv_cache_bits=(1 if mla else 2) * n_attn * c.seq_len * kv * AB, act_bits=n_act * AB,
+                 kv_cache_bits=(1 if mla else 2) * sum(kvw) * kv * AB, act_bits=n_act * AB,
                  residual_bits=dim * p.XW, score_buf_bits=c.seq_len * 32)
     return Images(params, prog, txt, wrom, rq, nc, silu, rsq, exp2, cos, sin, stats, crom, rbias)
 

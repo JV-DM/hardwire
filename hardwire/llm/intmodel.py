@@ -406,14 +406,15 @@ class IntLlama:
             for h in range(c.n_heads):
                 kvh = (h // c.kv_mul) * hs
                 qh = q[h * hs:(h + 1) * hs]
-                sc = self.KC[l, :pos + 1, kvh:kvh + hs] @ qh            # int scores
+                lo = c.attn_lo(l, pos)                                # sliding window: last W positions
+                sc = self.KC[l, lo:pos + 1, kvh:kvh + hs] @ qh          # int scores
                 d = sc.max() - sc
                 u = (d * L["MA"]) >> L["SA"]
                 ip, fp = u >> P.UF, u & ((1 << P.UF) - 1)
                 e = np.where(ip < 32, self.EXP2[fp] >> np.minimum(ip, 31), 0)
                 tot = int(e.sum())
                 rec = (1 << P.RECF) // tot
-                num = e @ self.VC[l, :pos + 1, kvh:kvh + hs]
+                num = e @ self.VC[l, lo:pos + 1, kvh:kvh + hs]
                 att[h * hs:(h + 1) * hs] = self.sat((num * rec + (1 << (P.RECF - 1))) >> P.RECF, self.p.AB)
             o = self.matvec(L["wo"], att)[1]
             x = self.sat(x + o, P.XW)
@@ -443,13 +444,14 @@ class IntLlama:
         for h in range(nh):
             kvh = (h // kvmul) * hs
             qh = q[h * hs:(h + 1) * hs]
-            sc = self.KC[l, :pos + 1, kvh:kvh + hs] @ qh
+            lo = self.c.attn_lo(l, pos)
+            sc = self.KC[l, lo:pos + 1, kvh:kvh + hs] @ qh
             d = sc.max() - sc
             u = (d * L["MA"]) >> L["SA"]
             ip, fp = u >> P.UF, u & ((1 << P.UF) - 1)
             e = np.where(ip < 32, self.EXP2[fp] >> np.minimum(ip, 31), 0)
             rec = (1 << P.RECF) // int(e.sum())
-            num = e @ V[l, :pos + 1, kvh:kvh + hs]
+            num = e @ V[l, lo:pos + 1, kvh:kvh + hs]
             att[h * hs:(h + 1) * hs] = self.sat((num * rec + (1 << (P.RECF - 1))) >> P.RECF, P.AB)
         return att
 
