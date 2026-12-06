@@ -5,9 +5,10 @@ PolyForm Noncommercial License 1.0.0 below. Using it in, or for, a business,
 or selling it or anything made with it, needs separate written permission
 from the copyright holder.
 
-Files in pdk/ihp-sg13g2/ (IHP PDK Authors) and templates/ttihp-verilog-template/
-(Tiny Tapeout) are third-party and keep their own licenses (Apache 2.0); see
-the license headers and LICENSE files in those folders.
+Files in pdk/ihp-sg13g2/ (IHP Open PDK, Apache 2.0; OpenROAD-flow-scripts,
+BSD 3-Clause) and templates/ttihp-verilog-template/ (Tiny Tapeout, Apache 2.0)
+are third-party and keep their own licenses; see pdk/ihp-sg13g2/NOTICE.md and
+the LICENSE files in those folders.
 
 ====================================================================
 

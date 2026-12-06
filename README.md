@@ -116,5 +116,6 @@ python tests/test_random_models.py 30                        # small-network flo
 hardwire is free for personal use and other noncommercial purposes (research, study, hobby projects,
 education, nonprofits) under the [PolyForm Noncommercial License 1.0.0](LICENSE). Commercial use,
 including using it in or for a company or selling chips made with it, needs separate written
-permission: open an issue or contact JV-DM. The third-party files in `pdk/ihp-sg13g2/` and
-`templates/ttihp-verilog-template/` keep their own Apache 2.0 licenses.
+permission: open an issue or contact JV-DM. The third-party files in `pdk/ihp-sg13g2/` (IHP Open PDK, Apache 2.0; OpenROAD-flow-scripts,
+BSD 3-Clause) and `templates/ttihp-verilog-template/` (Tiny Tapeout, Apache 2.0) keep their own
+licenses; see `pdk/ihp-sg13g2/NOTICE.md`.
