@@ -333,17 +333,18 @@ def checklist(rep):
           "(use --lvs-all)" if so.get("lvs_skipped_too_large") else "")) if so.get("lvs") else ""),
         ("Read timing of the ROM characterized (IHP PSP models, corners)", "done",
          "results/rom_read_characterization.json in the hardwire repo"),
-        ("KV cache and score buffer as IHP SRAM macros", "open", "behavioural memories in rtl/ today"),
-        ("Pitch-matched wordline drivers for the ROM macros", "open", "drivers are synthesized cells today"),
-        ("Full-chip floorplan, place and route with the macros (OpenROAD)", "open", ""),
-        ("Static timing at the slow corner (OpenSTA) on the routed chip", "open", ""),
-        ("Pad ring / I/O cells and bond-out", "open", "IHP sg13g2_io library"),
-        ("Full-chip DRC (incl. density fill) and LVS", "open", ""),
+        ("KV cache, score buffer, host port, link and pad ring (chip_top)", "open",
+         "run `hardwire layout` (docs/layout.md): SRAM macros, SPI port, link, IHP I/O cells"),
+        ("Full-chip floorplan, place and route with the macros (OpenROAD)", "open", "`hardwire layout`"),
+        ("Full-chip DRC (incl. metal fill and seal ring) and LVS", "open", "`hardwire layout --lvs`"),
+        ("Static timing at the slow corner (OpenSTA) on the routed chip", "open",
+         "reports/timing_* of `hardwire layout`; the engine needs pipelining to close 25 MHz"),
+        ("Package and board", "open", "`hardwire board` (docs/board.md)"),
         ("Foundry submission (IHP open MPW or Europractice)", "open", "docs/tapeout.md"),
     ]
     out = ["# Tape-out checklist", "",
-           "This package is verified up to the hardened ROM macros. The open items below are needed before",
-           "a foundry will accept the design; `docs/tapeout.md` in the hardwire repo explains each one.", "",
+           "This package is verified up to the hardened ROM macros. `hardwire layout` takes it the rest of",
+           "the way to a GDSII (pads, macros, place and route, DRC/LVS); `docs/tapeout.md` explains each step.", "",
            "| step | status | where |", "|---|---|---|"]
     for a_, b_, c_ in rows:
         mark = {"done": "✅ done", "open": "⬜ open", "skipped": "⚪ skipped"}.get(b_, f"❌ {b_}")

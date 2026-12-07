@@ -323,13 +323,23 @@ detailed_placement -max_displacement {{2000 400}}
 check_placement
 global_route -congestion_iterations 60 -allow_congestion -guide_file {out}/flow/route.guide
 write_db {out}/flow/4_groute.odb
+write_guides {out}/flow/route.guide
+"""
+    if stage == "droute":
+        # a fresh process: the global router's memory is gone before the detailed router starts
+        return head + f"""read_db {out}/flow/4_groute.odb
+read_guides {out}/flow/route.guide
+source {out}/flow/constraints.sdc
+source {P['setrc']}
+set_propagated_clock [all_clocks]
+set_thread_count {threads}
 detailed_route -output_drc {out}/reports/route_drc.rpt -bottom_routing_layer Metal2 -top_routing_layer Metal5 -droute_end_iter 40 -verbose 1
 check_antennas -report_file {out}/reports/antenna.rpt
 filler_placement {{{' '.join(FILL)}}}
 global_connect
 density_fill -rules {P['dir']}/fill.json
 write_db {out}/flow/5_route.odb
-estimate_parasitics -global_routing
+estimate_parasitics -placement
 puts "METRIC_BEGIN"
 report_design_area
 report_worst_slack -max
@@ -634,10 +644,10 @@ def build(die: str, out: str, pdir: str, im=None, clock_ns: float = 40.0, util: 
         density = min(0.95, max(0.62, rep["synth"]["cell_area_um2"] / free * 1.3 + 0.08))
     else:
         density = 0.62
-    for st in ("place", "cts", "route"):
-        if st in todo:
+    for st in ("place", "cts", "route", "droute"):
+        if (st if st != "droute" else "route") in todo:
             log = timed(st, lambda: run_openroad(out, st, stage_tcl(P, out, st, clock_ns, threads, density=density), timeout))
-            if st == "route":
+            if st == "droute":
                 rep["route"] = route_metrics(out, log)
                 _log(f"route: {rep['route']}")
     if "gds" in todo:

@@ -96,6 +96,13 @@ hardwire board die -o board --dies 1                 # KiCad project, Gerbers, B
 hardwire run-board tok512.bin --port /dev/ttyACM0 --prompt "Once upon a time"
 ```
 
+<p align="center">
+  <img src="docs/img/die-test-chip.png" width="330" alt="Generated die: seal ring, pad ring with bond pads, SRAM and ROM macros, routed core">
+  <img src="docs/img/board-2die-top.png" width="500" alt="Generated two-die board, top layer">
+</p>
+<p align="center"><sub>Left: a flow-test die from <code>hardwire layout</code> (IHP 130 nm, 1.56 mm, DRC clean, LVS match).
+Right: a two-die board from <code>hardwire board</code> (routed, 0 DRC violations).</sub></p>
+
 Bigger models:
 
 ```bash
@@ -136,9 +143,10 @@ box you can plug into a computer:
       program (`hardwire run-board`).
 - [x] **The board.** `hardwire board`: QFN packages, regulators, oscillators, RP2040 host
       bridge, link headers; routed, DRC-clean, with fab files ([board.md](docs/board.md)).
-- [ ] **Timing closure.** The engine is generated for clarity, not speed. The full engine does
-      not meet 25 MHz at 130 nm yet, because it has long combinational paths in the
-      normalisation and softmax units. It needs pipelining and a setup-repair pass.
+- [ ] **Timing closure and engine area.** The engine is generated for clarity, not speed or
+      area. On a full engine die at 25 MHz (130 nm), about 5,100 endpoints still miss setup
+      after the clock tree. Its 4.96 mm² of logic also dwarfs a small model's ROM. Pipelining,
+      sharing the wide arithmetic, and a setup-repair pass are next.
 - [ ] **Pitch-matched ROM drivers.** The ROM decoders are standard cells beside each array;
       drivers matched to the row pitch would save area.
 - [ ] **Enclosure and cooling** for the big multi-chip systems (160–400 W), or a cold plate

@@ -8,12 +8,13 @@ complete, rule-clean chip layout. This page explains the open items on
 
 | step | why it is needed | status in hardwire |
 |---|---|---|
-| KV cache and score buffer as SRAM macros | the RTL models them as behavioural memories; on silicon they must be IHP SRAM macros (`RM_IHPSG13_*`), which are synchronous like the ROMs | open |
-| Pitch-matched wordline drivers | the ROM rows are 0.765 µm apart, too dense to route hundreds of wordlines from standard cells | open |
-| Floorplan, place and route | position the ROM and SRAM macros, place the engine's standard cells, route everything (OpenROAD, as the small-network flow already does) | open for the LLM chip |
-| Static timing at the slow corner | prove the clock target on the routed chip; the ROM Liberty views in `rom/*_ss.lib` provide the macro timing | open |
-| Pad ring and bond-out | I/O cells (IHP `sg13g2_io`), power pads, a pinout for the package | open |
-| Full-chip DRC (with metal fill) and LVS | the foundry's acceptance check on the final GDS | open (done per ROM macro) |
+| KV cache and score buffer as SRAM macros | the engine's memories must be IHP SRAM macros (`RM_IHPSG13_*`) on silicon | done: falling-edge SRAM wrappers, verified through the pads in simulation |
+| ROM pins the router can reach | the ROM rows are 0.765 µm apart, too dense for plain routing | done: track-aligned Metal3 pins, Metal4 power straps; decoders are standard cells beside each array |
+| Floorplan, place and route | position the macros, place and route the engine | done: `hardwire layout` ([layout.md](layout.md)) |
+| Pad ring and bond-out | I/O cells, power pads, bond pads, a pinout for the package | done: 32 IHP I/O cells; the board compiler maps them to a QFN |
+| Full-chip DRC (with metal fill) and LVS | the foundry's acceptance check on the final GDS | done on the flow test die (0 DRC errors, LVS match inside the I/O ring) |
+| Static timing at the slow corner | prove the clock target on the routed chip | open: the full engine misses setup at 25 MHz; needs pipelining |
+| Package and board | get the die onto something a computer can talk to | done in software: `hardwire board` ([board.md](board.md)); not yet built |
 
 ## Ways to get chips made
 

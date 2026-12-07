@@ -72,4 +72,8 @@ The array macros now come with what place-and-route needs:
 
 ## Results
 
-See the "Layout results" section of `results/layout_and_board.md`.
+[results/layout_and_board.md](../results/layout_and_board.md) has the numbers:
+
+- **Flow test die** (pad ring, SPI port, SRAM and ROM macros): 1.56 mm, routed with 0
+  violations, 0 DRC errors on IHP's deck, LVS match.
+- **Full engine:** 359k cells, a 3.8 mm die.
