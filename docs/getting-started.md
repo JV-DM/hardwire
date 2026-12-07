@@ -23,7 +23,11 @@ you run.
 | KLayout ≥ 0.30.5 with Ruby | DRC and LVS signoff with IHP's rule decks | klayout.de packages; or build it (below) |
 | IHP Open PDK | signoff decks, transistor models | `git clone https://github.com/IHP-GmbH/IHP-Open-PDK` |
 | Yosys | `--synth` (engine area), small-network flow | `apt install yosys` or OSS CAD Suite |
-| OpenROAD | small-network place and route | OSS CAD Suite / litex-hub conda |
+| OpenROAD | place and route: small networks, full LLM dies (`hardwire layout`) | OSS CAD Suite / litex-hub conda |
+| OpenROAD-flow-scripts (just its `flow/platforms/ihp-sg13g2`) | I/O cells, SRAM macros, bond pads, fill rules for `hardwire layout` | `git clone https://github.com/The-OpenROAD-Project/OpenROAD-flow-scripts` |
+| [pycell4klayout-api](https://github.com/IHP-GmbH/pycell4klayout-api) + IHP PDK | the IHP seal ring PCell in `hardwire layout` | `git clone`, then `IHP_PYCELL_API=.../source/python`; the PDK's `pypreprocessor` submodule must be checked out |
+| KiCad 7 (`kicad-cli` and the `pcbnew` Python module) | `hardwire board` | `apt install kicad` (the module lives in the system Python: set `KICAD_PYTHON` if it is not `/usr/bin/python3`) |
+| Freerouting + Java 21 | autorouting in `hardwire board` | download the jar from github.com/freerouting/freerouting and set `FREEROUTING_JAR`; 1.9 needs `xvfb-run` on a server |
 | VACASK (`pip install vacask`) | re-running the ROM transistor-level characterization | optional: the results ship in `results/` |
 
 Tell hardwire where the PDK and tools are with environment variables:
@@ -32,7 +36,13 @@ Tell hardwire where the PDK and tools are with environment variables:
 export IHP_PDK=$HOME/IHP-Open-PDK/ihp-sg13g2     # signoff and characterization
 export YOSYS=/path/to/yosys                        # only if not on PATH
 export OPENROAD=/path/to/openroad                  # only if not on PATH
+export HARDWIRE_ORFS_PLATFORM=$HOME/OpenROAD-flow-scripts/flow/platforms/ihp-sg13g2   # hardwire layout
+export IHP_PYCELL_API=$HOME/pycell4klayout-api/source/python                          # seal ring
+export FREEROUTING_JAR=$HOME/freerouting-1.9.0.jar                                    # hardwire board
 ```
+
+A full LLM die is big for open tools: synthesis takes about an hour and routing several hours
+on a laptop, and detailed routing wants about 4–6 GB of memory.
 
 ### KLayout without a GUI (servers)
 
