@@ -68,7 +68,8 @@ A 2-layer, 32-dim model with the generated engine (one bank, one head):
 | ROM | 16 array macros (weights, classifier, requantization, SiLU, RoPE): 0.17 mm² |
 | floorplan | 3.825 × 3.826 mm die, 16 macros on shelves |
 | placement / clock tree | done: 7.5 min / 5.5 min, no hold violations after the tree |
-| routing | running (global and detailed routing in separate processes to fit 8 GB) |
+| routing | not finished: after more than an hour, global routing was still working through congestion on a 2-core, 8 GB machine. A first attempt ran out of memory, so global and detailed routing now run in separate processes. |
 
-The engine dominates the die: the weights of a model this small take 3% of it. That is why the
-next step on the list is engine timing and area, not the flow.
+The engine dominates the die: the weights of a model this small take 3% of it. Its wide
+arithmetic is what congests the router. Engine area and timing are therefore the next step,
+not the flow itself.
