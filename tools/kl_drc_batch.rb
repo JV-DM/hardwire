@@ -31,10 +31,10 @@ def expand(path)
 end
 deck = File.expand_path(ENV["DECK"])
 text = expand(deck)
-# optional statements run just before an LVS deck compares the netlists, e.g. to treat foundry IP
-# (SRAM macros, I/O cells) as black boxes: LVS_PRE_COMPARE='blank_circuit("RM_*");flatten_circuit("x")'
+# optional Ruby run just before an LVS deck compares the netlists, e.g. to treat foundry IP
+# (SRAM macros, I/O cells) as black boxes: LVS_PRE_COMPARE='blank_circuit("RM_*")'
 if lvs && ENV["LVS_PRE_COMPARE"] && !ENV["LVS_PRE_COMPARE"].empty?
-  text = text.gsub(/^(\s*)success = compare/) { "#{$1}#{ENV["LVS_PRE_COMPARE"].gsub(";", "\n" + $1)}\n#{$1}success = compare" }
+  text = text.gsub(/^(\s*)success = compare/) { "#{ENV["LVS_PRE_COMPARE"]}\n#{$1}success = compare" }
 end
 eng = lvs ? LVS::LVSEngine::new : DRC::DRCEngine::new
 eng._start((lvs ? "LVS: " : "DRC: ") + deck)

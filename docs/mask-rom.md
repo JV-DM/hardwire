@@ -19,7 +19,8 @@ One read per clock cycle; data arrives the cycle after the address.
 | | value |
 |---|---|
 | Cell | 0.51 × 0.765 µm = 0.39 µm² per bit |
-| Macro (with tap and precharge rows) | 0.42 µm²/bit at 256 rows × 128 columns |
+| Macro (with tap and precharge rows) | 0.42 µm²/bit at 256 rows × 128 columns (array only) |
+| Macro with its routing pins and power straps (what the chip flow places) | 0.47 µm²/bit at 256 × 64 |
 | With decode, column mux, output register and wordline drivers | 0.56 µm²/bit (4096 × 64 bank) |
 | Read at the slow corner, 256-row bitline | discharge 1.7 ns, precharge 4.5 ns |
 
@@ -51,8 +52,25 @@ tools/rom_signoff.sh lvs rom/llm_wrom_b0_seg0.gds llm_wrom_b0_seg0 rom/llm_wrom_
 `hardwire chip` runs these automatically when `IHP_PDK` and KLayout 0.30.5+ are available
 (see [getting-started.md](getting-started.md)).
 
+## Pins for place-and-route
+
+The array is wired for the full-chip flow (`hardwire layout`, [layout.md](layout.md)):
+
+- **Wordlines and `PRE_N`.** They leave the array on Metal3 stubs. Each stub jogs onto the
+  chip's 0.42 µm Metal3 track grid. The two rows of a cell pair are 0.51 µm apart, so the lower
+  one jogs down and the upper one up; neighbours stay at least 0.22 µm apart.
+- **Track alignment.** The flow places macros on that grid, so every wordline pin sits on a
+  routing track and the router connects straight to it.
+- **Bitline pins** are 2 µm tall on Metal2 at the top edge.
+- **Power.** VDD and VSS come in on two Metal4 straps on the left edge, with via stacks down to
+  the Metal1 buses. The chip power grid lands on them with Metal5.
+- **LEF obstructions** cover everything except the pin ends, so the router never runs into the
+  stubs, jogs or landing pads.
+
+DRC (IHP deck) is clean and LVS matches with the pins in place.
+
 ## Limits
 
-The wordline drivers are synthesized standard cells today. A production version needs
-drivers matched to the 0.765 µm row pitch, so that hundreds of wordlines don't have to be
-routed into the macro. That item is on every package's tape-out checklist.
+The decoders and wordline drivers are synthesized standard cells placed next to each macro by
+the chip flow, not drivers matched to the row pitch. That costs some area and decode delay,
+but nothing has to be routed into the array.

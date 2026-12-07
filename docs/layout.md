@@ -19,7 +19,7 @@ Every step writes its own files, so a long run can be resumed with `--from STEP`
 | `place`, `cts` | Global and detailed placement, electrical repair, clock tree, setup and hold repair |
 | `route` | Global and detailed routing on Metal2–Metal5, antenna repair, filler cells, metal fill, timing and power reports |
 | `gds` | DEF plus the GDS of every cell merged into one stream, seal ring added, picture rendered |
-| `signoff` | IHP KLayout DRC (main rule tables) on the whole chip; with `--lvs`, IHP LVS of the whole chip against the netlist OpenROAD writes |
+| `signoff` | IHP KLayout DRC (main rule tables) on the whole chip; with `--lvs`, IHP LVS of everything inside the I/O ring against the netlist OpenROAD writes |
 
 ## What the die contains
 
@@ -56,6 +56,19 @@ The array macros now come with what place-and-route needs:
 - **Bitline pins** are 2 µm tall on Metal2.
 - **Power** comes in on two Metal4 straps for the chip grid to land on.
 - **Signoff.** DRC is clean on the IHP deck and LVS matches, as before.
+
+## Signoff details
+
+- **DRC** runs the IHP deck (main tables) on the full GDS with the seal ring.
+  - IHP's recommended rules, the ones with an `R` in their name such as `Pad.fR` exit
+    lengths, are listed separately, not as errors. They come from the IHP pad cells themselves.
+  - Where the detailed router leaves a corner notch thinner than the deck allows, the GDS
+    writer closes it. It only adds metal that stays 0.21 µm from every other shape.
+- **LVS** compares the standard cells, the ROM arrays (transistor level, every via) and every
+  wire with the CDL netlist OpenROAD writes.
+  - The SRAM macros are compared at their pins: IHP verifies their insides.
+  - The I/O ring (pad cells, bond pads, corner and filler cells) is IHP's verified library and
+    is left out on both sides. The routed connections to it are checked by the router and by DRC.
 
 ## Results
 

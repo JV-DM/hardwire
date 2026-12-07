@@ -18,7 +18,8 @@ test = ["onnxruntime", "pytest"]
 hardwire = "hardwire.cli:main"
 
 [tool.setuptools]
-packages = ["hardwire", "hardwire.llm", "hardwire.rom"]
+packages = ["hardwire", "hardwire.llm", "hardwire.rom", "hardwire.board"]
 
 [tool.setuptools.package-data]
 "hardwire.llm" = ["*.json"]
+"hardwire.board" = ["firmware/*.py"]

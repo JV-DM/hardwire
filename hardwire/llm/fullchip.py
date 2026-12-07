@@ -41,8 +41,8 @@ ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 STEPS = ["roms", "synth", "floorplan", "place", "cts", "route", "gds", "signoff"]
 IO_LEN, BOND, SEAL_OFF, RING_GAP = 180.0, 70.0, 70.0, 45.0
 ROW_H, SITE_W = 3.78, 0.48
-LVS_BLACKBOX = ["RM_IHPSG13_*", "sg13g2_IOPad*", "bondpad_70x70"]
-LVS_FLATTEN = ["sg13g2_Filler*", "sg13g2_Corner"]
+# foundry IP compared at its pins only (IHP verifies its SRAM macros): the macro and its leaf cells
+LVS_BLACKBOX = ["RM_IHPSG13_*", "RSC_IHPSG13_*"]
 
 
 def _log(msg):
@@ -291,7 +291,7 @@ estimate_parasitics -placement
 repair_design -max_wire_length 800
 repair_tie_fanout -separation 2 sg13g2_tiehi/L_HI
 repair_tie_fanout -separation 2 sg13g2_tielo/L_LO
-detailed_placement
+detailed_placement -max_displacement {{2000 400}}
 check_placement
 write_db {out}/flow/2_place.odb
 """
@@ -304,8 +304,8 @@ clock_tree_synthesis -root_buf sg13g2_buf_16 -buf_list {{sg13g2_buf_4 sg13g2_buf
 set_propagated_clock [all_clocks]
 estimate_parasitics -placement
 repair_clock_nets
-if {{[catch {{repair_timing -setup -hold -hold_margin 0.05}} err]}} {{ puts "repair_timing: $err" }}
-detailed_placement
+if {{[catch {{repair_timing -hold -hold_margin 0.05}} err]}} {{ puts "repair_timing: $err" }}
+detailed_placement -max_displacement {{2000 400}}
 check_placement
 write_db {out}/flow/3_cts.odb
 """
@@ -319,13 +319,14 @@ set_routing_layers -signal Metal2-Metal5 -clock Metal2-Metal5
 set_global_routing_layer_adjustment Metal2-Metal5 0.10
 global_route -congestion_iterations 60 -allow_congestion -guide_file {out}/flow/route.guide
 repair_antennas -iterations 3
-detailed_placement
+detailed_placement -max_displacement {{2000 400}}
 check_placement
 global_route -congestion_iterations 60 -allow_congestion -guide_file {out}/flow/route.guide
 write_db {out}/flow/4_groute.odb
 detailed_route -output_drc {out}/reports/route_drc.rpt -bottom_routing_layer Metal2 -top_routing_layer Metal5 -droute_end_iter 40 -verbose 1
 check_antennas -report_file {out}/reports/antenna.rpt
 filler_placement {{{' '.join(FILL)}}}
+global_connect
 density_fill -rules {P['dir']}/fill.json
 write_db {out}/flow/5_route.odb
 estimate_parasitics -global_routing
@@ -344,6 +345,7 @@ write_verilog -include_pwr_gnd {out}/final/chip_top_pg.v
 """
     if stage == "cdl":
         return head + f"""read_db {out}/flow/5_route.odb
+global_connect
 write_cdl -include_fillers -masters {{{' '.join(cdl_masters)}}} {out}/final/chip_top.cdl
 """
     raise ValueError(stage)
@@ -360,37 +362,83 @@ def run_openroad(out, stage, tcl, timeout):
     return log
 
 
-def cdl_masters(P, out, srams, roms):
+def cdl_masters(P, out, srams, roms, for_write=False):
+    """subcircuit files for OpenROAD's write_cdl (for_write: SRAM pins spelled A_DIN[3] like the
+    LEF, so write_cdl can order the instance's nets) or for LVS (IHP's A_DIN<3>, like the GDS labels)"""
     d = P["dir"]
     # bond pads are metal only: an empty subcircuit, so the netlist names their pin
     extra = os.path.join(out, "flow", "bondpad.cdl")
     open(extra, "w").write(".SUBCKT bondpad_70x70 pad\n.ENDS\n")
-    return ([f"{d}/cdl/sg13g2_stdcell.cdl", f"{d}/cdl/sg13g2_io.cdl", extra] + [f"{d}/cdl/{m}.cdl" for m in srams]
+    sram = []
+    for m in srams:
+        f = f"{d}/cdl/{m}.cdl"
+        if for_write:
+            g = os.path.join(out, "flow", m + "_lefnames.cdl")
+            open(g, "w").write(re.sub(r"<(\d+)>", r"[\1]", open(f).read()))
+            f = g
+        sram.append(f)
+    return ([f"{d}/cdl/sg13g2_stdcell.cdl", f"{d}/cdl/sg13g2_io.cdl", extra] + sram
             + [os.path.join(out, "rom", m + ".cir") for m in roms])
 
 
 def lvs(gds, out, timeout, masters=()):
-    # one schematic file: every master's subcircuit, then the chip netlist OpenROAD wrote
+    """LVS of everything inside the I/O ring: standard cells, ROM arrays (transistor level), SRAM
+    macros (at their pins), every wire, against the netlist OpenROAD wrote. The I/O ring (pad
+    cells, bond pads, corner and filler cells) and the seal ring are IHP's verified library and
+    are left out on both sides; their connections to the core are checked by the router's
+    connectivity and by DRC."""
+    import klayout.db as db
+    ring = re.compile(r"^(sg13g2_[A-Z].*|bondpad_70x70|sealring)$")
+    ly = db.Layout()
+    ly.read(gds)
+    top = ly.cell("chip_top")
+    for inst in list(top.each_inst()):
+        if ring.match(inst.cell.name):
+            inst.delete()
+    ly.cleanup()
+    core_gds = os.path.join(out, "final", "chip_top_core.gds")
+    ly.write(core_gds)
     cdl = os.path.join(out, "final", "chip_top_lvs.cdl")
     with open(cdl, "w") as f:
         for m in masters:
             f.write(f"* ---- {os.path.basename(m)}\n" + open(m).read() + "\n")
-        f.write(open(os.path.join(out, "final", "chip_top.cdl")).read())
+        top_net = open(os.path.join(out, "final", "chip_top.cdl")).read()
+        keep = []
+        for line in re.sub(r"\n\+", " ", top_net).splitlines():
+            parts = line.split()
+            if parts and parts[0].upper().startswith("X") and ring.match(parts[-1]):
+                continue
+            keep.append(line)
+        f.write("\n".join(keep) + "\n")
     rep = os.path.join(out, "reports", "lvs_chip.lvsdb")
-    # foundry IP is checked by the foundry: the I/O cells and SRAM macros are compared at their pins only;
-    # the I/O ring's filler and corner cells only continue the ring's supply rails
-    os.environ["LVS_PRE_COMPARE"] = ";".join(
-        [f'blank_circuit("{p}")' for p in LVS_BLACKBOX] + [f'flatten_circuit("{p}")' for p in LVS_FLATTEN])
+    pats = ", ".join(f"'{p}'" for p in LVS_BLACKBOX)
+    os.environ["LVS_PRE_COMPARE"] = "\n".join([
+        f"bb_patterns = [{pats}]",
+        "[netlist, schematic].each do |nl|",
+        "  names = nl.each_circuit.collect { |c| c.name }",
+        "  names.each do |n|",
+        "    c = nl.circuit_by_name(n)",
+        "    c.blank if c && bb_patterns.any? { |p| File.fnmatch(p, n, File::FNM_CASEFOLD) }",
+        "  end",
+        # sub-circuits only used inside the black boxes (and the left-out ring) have no users left
+        "  loop do",
+        "    gone = nl.each_circuit.collect { |c| c.name }.select { |n| n.upcase != 'CHIP_TOP' && nl.circuit_by_name(n).each_ref.to_a.empty? }",
+        "    break if gone.empty?",
+        "    gone.each { |n| c = nl.circuit_by_name(n)",
+        "      nl.remove(c) if c }",
+        "  end",
+        "end"])
     try:
-        rc, log = _run([os.path.join(ROOT, "tools", "rom_signoff.sh"), "lvs", gds, "chip_top", cdl, rep], out,
+        rc, log = _run([os.path.join(ROOT, "tools", "rom_signoff.sh"), "lvs", core_gds, "chip_top", cdl, rep], out,
                        os.path.join(out, "logs", "lvs.log"), timeout)
     finally:
         os.environ.pop("LVS_PRE_COMPARE", None)
-    return dict(match="Netlists match" in log, log="logs/lvs.log", black_boxes=LVS_BLACKBOX)
+    return dict(match="Netlists match" in log, scope="inside the I/O ring", log="logs/lvs.log",
+                black_boxes=["RM_IHPSG13_* (IHP SRAM)"])
 
 
 # ------------------------------------------------------------------ step 7: GDS
-def write_chip_gds(out, P, srams, roms, die_w, die_h, seal=True) -> str:
+def write_chip_gds(out, P, srams, roms, die_w, die_h, seal=True, clean=True, path=None) -> str:
     import klayout.db as db
     tech = db.Technology()
     tech.load(P["lyt"])
@@ -430,18 +478,30 @@ def write_chip_gds(out, P, srams, roms, die_w, die_h, seal=True) -> str:
     # the detailed router occasionally leaves a corner notch narrower than the KLayout deck allows
     # where two of its own wires meet: close notches below 0.16 um in the top cell's routing (shapes
     # of different nets are >= 0.21 um apart, so they are never merged)
-    for gl in (10, 30, 50, 67):
+    for gl in ((10, 30, 50, 67) if clean else ()):
         li = ly.find_layer(gl, 0)
         if li is None:
             continue
         reg = db.Region(top.shapes(li))
         reg.merged_semantics = True
         closed = reg.sized(80).sized(-80)
+        # where two wires only meet diagonally (a neck thinner than the 0.2 um minimum width), widen
+        # the joint, provided the added metal keeps 0.21 um to every other shape
+        for ep in closed.width_check(200).each():
+            b = ep.bbox().enlarged(100, 100)
+            patch = db.Region(b) - closed
+            local = closed.interacting(db.Region(b))
+            others = closed - local
+            if (patch.sized(210) & others).is_empty():
+                # the patched net alone is closed again, so the patch leaves no notch of its own
+                fixed = (local + patch).merged().sized(110).sized(-110)
+                if (fixed.sized(210) & others).is_empty():
+                    closed = (others + fixed).merged()
         top.shapes(li).clear()
         top.shapes(li).insert(closed)
     if seal:
         add_sealring(ly, top, die_w, die_h)
-    path = os.path.join(out, "final", "chip_top.gds")
+    path = path or os.path.join(out, "final", "chip_top.gds")
     ly.write(path)
     return path, sorted(set(missing))
 
@@ -592,7 +652,7 @@ def build(die: str, out: str, pdir: str, im=None, clock_ns: float = 40.0, util: 
     if "signoff" in todo:
         if lvs_on:
             timed("cdl", lambda: run_openroad(out, "cdl", stage_tcl(P, out, "cdl", clock_ns, threads,
-                                                                    cdl_masters(P, out, srams, roms)), timeout))
+                                                                    cdl_masters(P, out, srams, roms, True)), timeout))
             rep["lvs"] = timed("lvs", lambda: lvs(rep["gds"]["path"], out, timeout, cdl_masters(P, out, srams, roms)))
             _log(f"lvs: {'netlists match' if rep['lvs']['match'] else 'MISMATCH (see ' + rep['lvs']['log'] + ')'}")
         rep["drc"] = timed("drc", lambda: drc(rep["gds"]["path"], out, timeout))

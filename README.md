@@ -7,8 +7,9 @@ for every token they generate. hardwire skips that entirely: it bakes the weight
 silicon as mask ROM, sitting right next to a small engine generated for that one model. The
 chip can't run anything else, but it never has to fetch a weight again.
 
-You hand it a model; it hands you back a plan, Verilog, ROM layouts and a simulation that
-matches the reference model bit for bit. It goes from a 260K-parameter toy that fits on a cheap
+You hand it a model; it hands you back a plan, Verilog, a laid-out die (GDSII with pad ring and
+seal ring), a KiCad board that carries the dies, and a simulation that matches the reference model
+bit for bit. It goes from a 260K-parameter toy that fits on a cheap
 130 nm shuttle chip all the way to a plan for Kimi K2, a 1-trillion-parameter model, spread over
 32 chips or a single wafer.
 
@@ -20,7 +21,7 @@ matches the reference model bit for bit. It goes from a 260K-parameter toy that 
 Right: real generated weight ROM on IHP 130 nm, every via is one bit of the model.</sub></p>
 
 > **Status:** a working research compiler, not a product. Everything below 130 nm is an
-> estimate, nothing has been fabricated yet, and the board-level pieces are still missing
+> estimate and nothing has been fabricated or assembled yet
 > (see [What's missing](#whats-missing)). Same idea as [Taalas](https://taalas.com)'
 > hardwired Llama chip, but out in the open.
 
@@ -31,6 +32,12 @@ Right: real generated weight ROM on IHP 130 nm, every via is one bit of the mode
   on boards or on one wafer.
 - **Build a chip.** Generates the engine RTL and the weight ROM for models that fit one chip,
   signs off the ROM layouts with IHP's own DRC/LVS decks, and simulates the chip writing text.
+- **Lay out the whole die.** Pad ring, SPI host port, chip-to-chip serial link, SRAM and ROM
+  macros, place and route, metal fill, seal ring, then IHP's DRC and LVS on the full chip.
+- **Compile the board.** Schematic and routed 4-layer PCB in KiCad, with a USB host bridge,
+  power, clocks and the die chain; checked by KiCad's DRC and netlist comparison, with Gerbers,
+  drill files, BOM and pick-and-place ready for a PCB house. Firmware and a host program
+  included.
 - **Build multi-chip systems.** Splits a model across chips (even single layers and the
   vocabulary), simulates the chips together in RTL, and emulates systems too big to simulate.
 - **Import real checkpoints.** Hugging Face safetensors, including fp8 releases, streamed layer
@@ -78,6 +85,17 @@ The first command builds a full chip package in `my_chip/` (Verilog, ROM GDS, ti
 DRC/LVS reports and a tape-out checklist). The second one lets you watch the simulated chip
 write a story.
 
+From there to a die and a board (needs OpenROAD and the
+[OpenROAD-flow-scripts](https://github.com/The-OpenROAD-Project/OpenROAD-flow-scripts) IHP
+platform for the I/O cells and SRAMs, KiCad 7 and Freerouting; see [layout](docs/layout.md) and
+[board](docs/board.md)):
+
+```bash
+hardwire layout stories260K.bin tok512.bin -o die --platform $ORFS/flow/platforms/ihp-sg13g2
+hardwire board die -o board --dies 1                 # KiCad project, Gerbers, BOM, DRC report
+hardwire run-board tok512.bin --port /dev/ttyACM0 --prompt "Once upon a time"
+```
+
 Bigger models:
 
 ```bash
@@ -105,25 +123,30 @@ holds their weights, which keeps the mask cost of a 50-chip system close to that
 
 ## What's missing
 
-The model-to-chip part works. What stands between this and a box you can plug into a computer:
+The model-to-die-to-board path works end to end in software. What stands between this and a
+box you can plug into a computer:
 
-- [ ] **Full-chip layout.** The ROM blocks are signed off one by one; placing and routing them
-      together with the engine logic, adding the pad ring and running full-chip DRC/LVS is next.
-- [ ] **KV cache as real SRAM macros.** The cache is behavioural RTL today; it needs a foundry
-      SRAM compiler.
-- [ ] **Chip-to-chip links.** Chips pass the residual over a wide parallel port in the RTL;
-      real chips need serial links (SerDes / UCIe IP) and a small link protocol.
-- [ ] **Host interface.** A simple serial port on the first and last chip, plus a PC program
-      that sends tokens in and reads tokens out.
-- [ ] **The board.** Packages for the chips, a PCB that chains them, voltage regulators (about
-      0.75 V core, 5–10 W per chip), clock distribution, a management microcontroller for
-      power-up and temperature, and a host bridge (FPGA or PCIe controller) to the computer.
-- [ ] **Enclosure and cooling.** Heatsinks and fans for a 160–400 W system, or a cold plate
-      and vertical power delivery for the wafer version.
-- [ ] **Driver and API.** A small server on the PC that tokenizes text and speaks an
-      OpenAI / llama.cpp style API.
-- [ ] **Real silicon.** A first demo chip on an IHP 130 nm shuttle (about €30–85k, or free
-      through IHP's open-source runs) would prove the ROM and engine in hardware.
+- [x] **Full-chip layout.** `hardwire layout`: pad ring, macros, place and route, fill, seal
+      ring, full-chip DRC and LVS on IHP's decks ([layout.md](docs/layout.md)).
+- [x] **KV cache as real SRAM macros.** IHP SRAM macros clocked on the falling edge; small
+      memories stay flip-flops.
+- [x] **Chip-to-chip links (on a board).** A 4-lane source-synchronous link between dies.
+      Serial links for long reach (SerDes, UCIe) between boards or packages are still open.
+- [x] **Host interface.** An SPI port on every die, a USB host bridge on the board, and a PC
+      program (`hardwire run-board`).
+- [x] **The board.** `hardwire board`: QFN packages, regulators, oscillators, RP2040 host
+      bridge, link headers; routed, DRC-clean, with fab files ([board.md](docs/board.md)).
+- [ ] **Timing closure.** The engine is generated for clarity, not speed. The full engine does
+      not meet 25 MHz at 130 nm yet, because it has long combinational paths in the
+      normalisation and softmax units. It needs pipelining and a setup-repair pass.
+- [ ] **Pitch-matched ROM drivers.** The ROM decoders are standard cells beside each array;
+      drivers matched to the row pitch would save area.
+- [ ] **Enclosure and cooling** for the big multi-chip systems (160–400 W), or a cold plate
+      and vertical power for the wafer version.
+- [ ] **An OpenAI / llama.cpp style API server** on top of `hardwire run-board`.
+- [ ] **Real silicon and a real board.** A first die on an IHP 130 nm shuttle (about €30–85k,
+      or free through IHP's open-source runs), packaged, on the generated board. Generated
+      footprints should be checked against the parts' datasheets before ordering.
 - [ ] **Accuracy on real models.** Ternary and int4 quality hasn't been measured on full-size
       checkpoints yet; better quantization (per-group scales, GPTQ-style rounding) will matter.
 - [ ] **More model families.** Qwen (projection biases), Gemma (GeGLU, soft-capping) and
@@ -142,7 +165,9 @@ Contributions and ideas on any of these are very welcome; open an issue.
 | [Hugging Face models](docs/models.md) | `hardwire convert`: what's supported, what's refused and why |
 | [Planning big models](docs/planning.md) | `hardwire plan`: process nodes, wafers, power, assumptions |
 | [Mask ROM](docs/mask-rom.md) | how weights become layout, and how it's checked |
-| [From package to silicon](docs/tapeout.md) | the remaining tape-out steps, shuttles, costs |
+| [Full-chip layout](docs/layout.md) | `hardwire layout`: pads, host port, link, SRAM/ROM macros, place and route, DRC/LVS |
+| [The board](docs/board.md) | `hardwire board` / `run-board`: schematic, routed PCB, fab files, firmware |
+| [From package to silicon](docs/tapeout.md) | shuttles, costs, what to do before tape-out |
 | [Small networks](docs/small-networks.md) | `hardwire net`: small classifiers to a Tiny Tapeout tile |
 
 Measured numbers behind the claims live in [`results/`](results/).
@@ -158,6 +183,8 @@ python tests/test_system.py stories260K.bin tok512.bin     # multi-chip systems 
 python tests/test_hf.py tok512.bin                         # Hugging Face import vs transformers
 python tests/test_multichip.py                             # the planner
 python tests/test_rom.py                                   # ROM banks and layouts
+python tests/test_chiptop.py tok512.bin                    # the die through its pads: SPI, link, SRAM
+python tests/test_board.py stories260K.bin tok512.bin      # board circuit, KiCad files, firmware
 ```
 
 ## Acknowledgements
