@@ -106,7 +106,11 @@ endmodule
 """
 
 
-def wrapper_verilog(name, p: BankPlan, macro_names):
+def wrapper_verilog(name, p: BankPlan, macro_names, comb=False):
+    """comb=False: registered output (data the cycle after the address, like the weight ROMs).
+    comb=True : the sampling latch drives q directly, so data arrives in the same cycle as its
+    address (address settles while clk is high, the array evaluates while clk is low); this reads
+    like an asynchronous table to logic that registers it on the next rising edge."""
     aw = max(1, (p.words - 1).bit_length())
     rw = max(1, (p.seg_rows - 1).bit_length())
     sw = max(1, (p.nseg - 1).bit_length())
@@ -118,7 +122,7 @@ def wrapper_verilog(name, p: BankPlan, macro_names):
     andt = " & ".join(f"bl{s}" for s in range(p.nseg))
     return f"""// synchronous mask ROM {name}: {p.words} words x {p.width} bits, {p.nseg} segment(s) of
 // {p.seg_rows} rows x {p.cols} columns (column mux {p.mux}). Address in cycle n -> data in cycle n+1.
-module {name}(input wire clk, input wire [{aw - 1}:0] a, output reg [{p.width - 1}:0] q);
+module {name}(input wire clk, input wire [{aw - 1}:0] a, output {"wire" if comb else "reg"} [{p.width - 1}:0] q);
   // precharge while clk is high, evaluate while clk is low, capture on the rising edge
   wire pre_n = ~clk;
   wire [{aw - 1}:0] prow = a >> {int(math.log2(p.mux))};
@@ -134,12 +138,12 @@ module {name}(input wire clk, input wire [{aw - 1}:0] a, output reg [{p.width - 
   always @* for (j = 0; j < {p.width}; j = j + 1) d[j] = bits[j * {p.mux} + col_sel];
   // sampler: transparent while evaluating (clk low), closed when precharge restarts
   always @* if (!clk) dl = d;
-  always @(posedge clk) q <= dl;
+  {"assign q = dl;" if comb else "always @(posedge clk) q <= dl;"}
 endmodule
 """
 
 
-def build(image, width, name, outdir, seg_rows=256, gds=True):
+def build(image, width, name, outdir, seg_rows=256, gds=True, comb=False):
     """Hardens one bank: per-segment GDS + behavioural views + wrapper. Returns a summary."""
     os.makedirs(outdir, exist_ok=True)
     p = plan(len(image), width, seg_rows)
@@ -153,7 +157,31 @@ def build(image, width, name, outdir, seg_rows=256, gds=True):
             L = RomLayout(bits, mn).build()
             L.write(os.path.join(outdir, mn + ".gds"))
             area += L.area_um2()
-    vlog.append(wrapper_verilog(name, p, mnames))
+            _write_views(L, outdir)
+    wrap = wrapper_verilog(name, p, mnames, comb)
+    vlog.append(wrap)
     with open(os.path.join(outdir, name + ".v"), "w") as f:
         f.write("\n".join(vlog))
-    return dict(plan=p, macros=mnames, macro_area_um2=area, verilog=os.path.join(outdir, name + ".v"))
+    # the wrapper alone, for synthesis (the arrays are hard macros: LEF/Liberty views)
+    with open(os.path.join(outdir, name + "_wrap.v"), "w") as f:
+        f.write(wrap)
+    return dict(plan=p, macros=mnames, macro_area_um2=area, verilog=os.path.join(outdir, name + ".v"),
+                wrapper=os.path.join(outdir, name + "_wrap.v"))
+
+
+_CHAR = None
+
+
+def _write_views(L, outdir):
+    """LEF, Liberty (typical and slow corner) and LVS netlist next to the macro GDS"""
+    global _CHAR
+    import json
+    from . import views
+    if _CHAR is None:
+        _CHAR = json.load(open(os.path.join(os.path.dirname(__file__), "..", "..", "results",
+                                            "rom_read_characterization.json")))
+    base = os.path.join(outdir, L.name)
+    open(base + ".lef", "w").write(views.lef(L))
+    open(base + ".lib", "w").write(views.liberty(L, _CHAR, "tt"))
+    open(base + "_ss.lib", "w").write(views.liberty(L, _CHAR, "ss"))
+    open(base + ".cir", "w").write(views.lvs_netlist(L))

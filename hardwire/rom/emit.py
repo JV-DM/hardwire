@@ -18,7 +18,7 @@ def _slices(words, nb, width):
 
 
 def _group(name, words, nb, width, aw_in, outdir, gds, seg_rows):
-    parts, files, area, plans = [], [], 0.0, []
+    parts, files, area, plans, wraps = [], [], 0.0, [], []
     for b, img in enumerate(_slices(words, nb, width)):
         bn = f"{name}_b{b}"
         r = B.build(img, width, bn, outdir, seg_rows=seg_rows, gds=gds)
@@ -27,9 +27,10 @@ def _group(name, words, nb, width, aw_in, outdir, gds, seg_rows):
         files.append(r["verilog"])
         area += r["macro_area_um2"]
         plans.append(r["plan"])
+        wraps.append(r["wrapper"])
     top = (f"module {name}(input wire clk, input wire [{aw_in - 1}:0] a, output wire [{nb * width - 1}:0] q);\n"
            + "\n".join(parts) + "\nendmodule\n")
-    return top, files, area, plans
+    return top, files, area, plans, wraps
 
 
 def emit(im, outdir, gds=False, seg_rows=256):
@@ -37,15 +38,33 @@ def emit(im, outdir, gds=False, seg_rows=256):
     nb, r, wbl = P["NB"], P["R"], P["WBL"]
     bl = lambda n: max(1, (int(n) - 1).bit_length())
     os.makedirs(outdir, exist_ok=True)
-    tops, files, area, info = [], [], 0.0, {}
+    tops, files, area, info, wraps = [], [], 0.0, {}, []
     for name, words, width, aw in (("llm_wrom", im.wrom or [0], r * 8 * wbl, bl(max(P["N_W"], 1))),
                                    ("llm_crom", im.crom, r * 64, bl(P["N_C"])),
                                    ("llm_rqrom", im.rq, 24, bl(P["N_RQ"]))):
-        t, f, a, plans = _group(name, words, nb, width, aw, outdir, gds, seg_rows)
+        t, f, a, plans, w = _group(name, words, nb, width, aw, outdir, gds, seg_rows)
         tops.append(t)
         files += f
+        wraps += w
         area += a
         info[name] = dict(banks=nb, words=len(words), width=width, plan=str(plans[0]))
     top = os.path.join(outdir, "llm_roms.v")
     open(top, "w").write("\n".join(tops))
-    return dict(files=files + [top], macro_area_um2=area, info=info)
+    return dict(files=files + [top], synth_files=wraps + [top], macro_area_um2=area, info=info)
+
+
+def emit_tables(im, outdir, gds=False, seg_rows=256):
+    """The SiLU/sigmoid table and the RoPE cos/sin tables as mask ROMs read in the same cycle
+    (bank.wrapper_verilog comb=True). The engine has 8R SiLU read ports and R RoPE ports: each
+    port is one copy of the same module, so the array layout is generated once per table."""
+    os.makedirs(outdir, exist_ok=True)
+    pack4 = lambda v: [sum(v[i + k] << (16 * k) for k in range(4)) for i in range(0, len(v), 4)]
+    files, area, info, wraps = [], 0.0, {}, []
+    for name, img, width in (("llm_silu_rom", im.silu, 16), ("llm_cos_rom", pack4(im.cos), 64),
+                             ("llm_sin_rom", pack4(im.sin), 64)):
+        r = B.build(img, width, name, outdir, seg_rows=seg_rows, gds=gds, comb=True)
+        files.append(r["verilog"])
+        wraps.append(r["wrapper"])
+        area += r["macro_area_um2"]
+        info[name] = dict(words=len(img), width=width, plan=str(r["plan"]), macros=r["macros"])
+    return dict(files=files, synth_files=wraps, macro_area_um2=area, info=info)

@@ -1,0 +1,105 @@
+"""The schematic (.kicad_sch, KiCad 7 format): one box symbol per part with its pins on the left
+and right, every pin tied to its net by a global label. KiCad reads it, plots it and exports its
+netlist; the board flow checks that this netlist equals the PCB's.
+"""
+from __future__ import annotations
+
+import uuid
+from typing import Dict, List
+
+from .design import Board
+
+G = 2.54
+
+
+def _u():
+    return str(uuid.uuid4())
+
+
+def _sym_name(p):
+    return f"{p.value}_{p.footprint.name}".replace(" ", "_").replace("/", "_")
+
+
+def _layout(p):
+    """unique pins split between the two sides; returns [(num, name, side, row)], rows"""
+    pins = [(n, nm) for n, nm in p.pins if n in {q.num for q in p.footprint.pads}]
+    half = (len(pins) + 1) // 2
+    out = [(n, nm, "L" if i < half else "R", i if i < half else i - half) for i, (n, nm) in enumerate(pins)]
+    return out, max(half, 1)
+
+
+def lib_symbol(p) -> str:
+    pins, rows = _layout(p)
+    w = 10.16 if len(pins) > 2 else 5.08
+    if any(len(nm) > 6 for _, nm, _, _ in pins):
+        w = 15.24
+    h = rows * G
+    s = [f'    (symbol "hw:{_sym_name(p)}" (in_bom yes) (on_board yes)',
+         f'      (property "Reference" "{p.ref}" (at 0 {h / 2 + 2.54:.2f} 0) (effects (font (size 1.27 1.27))))',
+         f'      (property "Value" "{p.value}" (at 0 {-h / 2 - 2.54:.2f} 0) (effects (font (size 1.27 1.27))))',
+         f'      (property "Footprint" "hardwire:{p.footprint.name}" (at 0 0 0) (effects (font (size 1.27 1.27)) hide))',
+         f'      (symbol "{_sym_name(p)}_0_1" (rectangle (start {-w / 2:.2f} {h / 2:.2f}) (end {w / 2:.2f} {-h / 2:.2f}) '
+         f'(stroke (width 0.254) (type default)) (fill (type background))))',
+         f'      (symbol "{_sym_name(p)}_1_1"']
+    for num, nm, side, row in pins:
+        y = h / 2 - G / 2 - row * G
+        x = -w / 2 - G if side == "L" else w / 2 + G
+        ang = 0 if side == "L" else 180
+        s.append(f'        (pin passive line (at {x:.2f} {y:.2f} {ang}) (length 2.54) (name "{nm}" (effects (font (size 1.0 1.0)))) '
+                 f'(number "{num}" (effects (font (size 1.0 1.0)))))')
+    s.append("      )\n    )")
+    return "\n".join(s), w, h, pins
+
+
+def write_sch(B: Board, path: str, project: str):
+    root = _u()
+    libs, seen = [], {}
+    for p in B.parts:
+        nm = _sym_name(p)
+        if nm not in seen:
+            text, w, h, pins = lib_symbol(p)
+            seen[nm] = (w, h, pins)
+            libs.append(text)
+    body = []
+    # grid of symbols, groups in columns
+    x0, y0 = 25.4, 25.4
+    col_x, col_y, col_w = x0, y0, 0.0
+    max_y = 260.0
+    for i, p in enumerate(B.parts):
+        w, h, pins = seen[_sym_name(p)]
+        if not p.pins:
+            continue
+        need = h + 12.7
+        if col_y + need > max_y:
+            col_x += col_w + 40.64
+            col_y, col_w = y0, 0.0
+        cx = round((col_x + w / 2 + 12.7) / G) * G
+        cy = round((col_y + h / 2 + 5.08) / G) * G
+        col_y += need
+        col_w = max(col_w, w + 25.4)
+        uid = _u()
+        body.append(f'  (symbol (lib_id "hw:{_sym_name(p)}") (at {cx:.2f} {cy:.2f} 0) (unit 1) (in_bom yes) (on_board yes) (dnp no)\n'
+                    f'    (uuid {uid})\n'
+                    f'    (property "Reference" "{p.refdes}" (at {cx:.2f} {cy - h / 2 - 1.5:.2f} 0) (effects (font (size 1.27 1.27))))\n'
+                    f'    (property "Value" "{p.value}" (at {cx:.2f} {cy + h / 2 + 1.5:.2f} 0) (effects (font (size 1.27 1.27))))\n'
+                    f'    (property "Footprint" "hardwire:{p.footprint.name}" (at {cx:.2f} {cy:.2f} 0) (effects (font (size 1.27 1.27)) hide))\n'
+                    f'    (property "MPN" "{p.mpn}" (at {cx:.2f} {cy:.2f} 0) (effects (font (size 1.27 1.27)) hide))\n'
+                    + "".join(f'    (pin "{num}" (uuid {_u()}))\n' for num, _, _, _ in pins) +
+                    f'    (instances (project "{project}" (path "/{root}" (reference "{p.refdes}") (unit 1))))\n  )')
+        for num, nm, side, row in pins:
+            net = p.nets.get(num)
+            y = cy - (h / 2 - G / 2 - row * G)
+            x = cx - w / 2 - G if side == "L" else cx + w / 2 + G
+            if not net:
+                body.append(f'  (no_connect (at {x:.2f} {y:.2f}) (uuid {_u()}))')
+                continue
+            ang = 180 if side == "L" else 0
+            just = "right" if side == "L" else "left"
+            body.append(f'  (global_label "{net}" (shape passive) (at {x:.2f} {y:.2f} {ang}) (fields_autoplaced)\n'
+                        f'    (effects (font (size 1.0 1.0)) (justify {just})) (uuid {_u()})\n'
+                        f'    (property "Intersheetrefs" "${{INTERSHEET_REFS}}" (at {x:.2f} {y:.2f} 0) (effects (font (size 1.0 1.0)) hide)))')
+    text = (f'(kicad_sch (version 20230121) (generator hardwire)\n  (uuid {root})\n  (paper "A2")\n'
+            f'  (title_block (title "{B.name}") (comment 1 "generated by hardwire.board"))\n'
+            f'  (lib_symbols\n' + "\n".join(libs) + "\n  )\n" + "\n".join(body) +
+            f'\n  (sheet_instances (path "/" (page "1")))\n)\n')
+    open(path, "w").write(text)

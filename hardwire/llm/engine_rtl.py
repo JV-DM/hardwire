@@ -746,14 +746,36 @@ module llm_mems #(parameter MEMDIR = "./")(
   assign rq_q = rqq;
 `endif
   genvar gs;
+  genvar gq;
+`ifdef MASK_ROM_TABLES
+  // silicon: one mask-ROM copy of each table per read port, data in the same cycle (hardwire.rom.emit_tables)
+  generate for (gs = 0; gs < 8*@R@; gs = gs + 1) begin : sp
+    llm_silu_rom u (.clk(clk), .a(silu_a[@SLAW@*gs +: @SLAW@]), .q(silu_q[16*gs +: 16]));
+  end endgenerate
+  generate for (gq = 0; gq < @R@; gq = gq + 1) begin : rq_ports
+    llm_cos_rom uc (.clk(clk), .a(rope_a[@ROAW@*gq +: @ROAW@]), .q(cos_q[64*gq +: 64]));
+    llm_sin_rom us (.clk(clk), .a(rope_a[@ROAW@*gq +: @ROAW@]), .q(sin_q[64*gq +: 64]));
+  end endgenerate
+`else
   generate for (gs = 0; gs < 8*@R@; gs = gs + 1) begin : sp   // 8R read ports (replicated table in silicon)
     assign silu_q[16*gs +: 16] = silurom[silu_a[@SLAW@*gs +: @SLAW@]];
   end endgenerate
-  genvar gq;
   generate for (gq = 0; gq < @R@; gq = gq + 1) begin : rq_ports   // R read ports
     assign cos_q[64*gq +: 64] = cosrom[rope_a[@ROAW@*gq +: @ROAW@]];
     assign sin_q[64*gq +: 64] = sinrom[rope_a[@ROAW@*gq +: @ROAW@]];
   end endgenerate
+`endif
+`ifdef SRAM_MACROS
+  // silicon: KV cache and score buffer on SRAM macros clocked on the falling edge
+  // (hardwire.llm.chiptop), which reads like the asynchronous model below
+  llm_kvmem u_kc (.clk(clk), .a(kv_a), .we(kv_we), .sl(kv_sl), .d(k_d), .q(k_q));
+  generate if (@VFK@) begin : vfk
+    assign v_q = k_q;
+  end else begin : vcm
+    llm_kvmem u_vc (.clk(clk), .a(kv_a), .we(kv_we), .sl(kv_sl), .d(v_d), .q(v_q));
+  end endgenerate
+  llm_scmem u_sc (.clk(clk), .a(sc_a), .we(sc_we), .d(sc_d), .q(sc_q));
+`else
   assign k_q = kc[kv_a];
   assign v_q = @VFK@ ? kc[kv_a] : vc[kv_a];
   assign sc_q = scb[sc_a];
@@ -764,6 +786,7 @@ module llm_mems #(parameter MEMDIR = "./")(
     end
     if (sc_we) scb[sc_a] <= sc_d;
   end
+`endif
 endmodule
 
 // ---------------------------------------------------------------------- chip = core + memories
@@ -788,7 +811,8 @@ endmodule
 """
 
 
-def gen_engine(params) -> str:
+def engine_params(params) -> dict:
+    """every @NAME@ value of the engine template (derived widths included)"""
     dec, off = [], 0
     for name, w in FIELDS:
         dec.append(f"  wire [{w - 1}:0] f_{name} = ins[{off + w - 1}:{off}];\n")
@@ -819,6 +843,11 @@ def gen_engine(params) -> str:
         rep[f"OP_{k}"] = v
     for k, v in MODE.items():
         rep[f"MODE_{k}"] = v
+    return rep
+
+
+def gen_engine(params) -> str:
+    rep = engine_params(params)
     s = TEMPLATE
     for k, v in rep.items():
         if isinstance(v, (int, str)):
