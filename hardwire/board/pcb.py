@@ -265,8 +265,11 @@ def write_pcb(B: Board, path: str, routes: str = "", outer_gnd: bool = False):
         ("GND", "In1.Cu", (e, e, W - e, H - e)),
         # In2.Cu: +3V3 everywhere; the 1.2 V core supply is routed as tracks (power class)
         ("+3V3", "In2.Cu", (e, e, W - e, H - e))]
+    # big boards: rows of BGA fan-out vias sit 1 mm apart, so the planes need a tighter clearance to
+    # flow between them (0.15 mm clearance and minimum width leave a 0.25 mm neck between two vias)
+    zc = 0.15 if getattr(B, "big", False) else 0.25
     for net, layer, box in zones:
-        out.append(zone(net, netcode[net], layer, box))
+        out.append(zone(net, netcode[net], layer, box, clearance=zc, width=zc))
     if outer_gnd:
         out.append(zone("GND", netcode["GND"], "F.Cu", (e, e, W - e, H - e), solid=True))
         out.append(zone("GND", netcode["GND"], "B.Cu", (e, e, W - e, H - e), solid=True))
@@ -423,6 +426,16 @@ def link_route(B: Board, netcode: Dict[str, int], layer_inner: str = "In2.Cu", l
                 seg(xv, ya, xv, yb, la, net)
                 seg(xv, yb, xb, yb, la, net)
                 n_turn += 1
+    # the supply core of every die (inside the link and host columns/rows): plane balls only
+    B.blocks = []
+    for i, part in enumerate(B.parts):
+        if part.value == chip:
+            fp = part.footprint
+            pt = getattr(fp, "pitch", 1.0)
+            off = max(abs(p.x) for p in fp.pads)
+            x, y, _ = B.pos[i]
+            h = off - 2 * pt + pt / 2
+            B.blocks.append((x - h, y - h, x + h, y + h))
     B.link_sexpr = "\n".join(out)
     B.link_geom = (vias, segs)
     B.link_nets = sorted({n for nets in hops.values() for n, _, _ in nets} - set(skipped))
@@ -634,6 +647,7 @@ def fanout(B: Board, netcode: Dict[str, int]):
             failed.append(f"{B.parts[q['i']].refdes}.{q['pad'].num}")
     B.fanout_sexpr = "\n".join(out)
     B.fanout_failed = failed
+    B.fanout_geom = (list(vias), list(stubs))
     return dict(vias=n_via, failed=failed)
 
 
@@ -652,7 +666,7 @@ def place_big(B: Board) -> Tuple[float, float]:
     pitch_x = cs + gap_x
     pitch_y = cs + 13.5 + 20.0
     W = host_w + turn + per * pitch_x - gap_x + turn
-    H = 12.0 + rows * pitch_y
+    H = max(12.0 + rows * pitch_y, 150.0)              # the host column needs ~150 mm
     P = Placer(W, H)
     pos = {}
 
@@ -668,6 +682,8 @@ def place_big(B: Board) -> Tuple[float, float]:
         x = host_w + turn + cs / 2 + col * pitch_x
         y = 8.0 + r * pitch_y + (13.5 + 8.0 if r % 2 == 0 else 0) + cs / 2
         rot = 0 if r % 2 == 0 else 180
+        # balls on the router's 0.2 mm grid
+        x, y = round(x / 0.2) * 0.2, round(y / 0.2) * 0.2
         g = B.groups[f"die{k}"]
         u = next(i for i in g if B.parts[i].value == B.spec.get("chip_name", "hardwire"))
         pol = next(i for i in g if B.parts[i].value.startswith("POL"))
@@ -688,17 +704,23 @@ def place_big(B: Board) -> Tuple[float, float]:
     pw = B.groups["power"]
     eps = [i for i in pw if B.parts[i].value == "EPS12V"]
     for j, i in enumerate(eps):
-        fix(i, 8.0, 30.0 + j * 18.0, 90)
+        fix(i, 8.0, 30.0 + j * 24.0, 90)
     r78 = next(i for i in pw if B.parts[i].value.startswith("R-78"))
     fix(r78, 28.0, 30.0, 0)
     mg = B.groups["mcu"]
     first = lambda v: next(i for i in mg if B.parts[i].value == v)
-    fix(first("USB-C"), 30.0, H - 3.75, 0)
-    fix(first("RP2040"), 40.0, H - 40.0, 0)
-    fix(first("W25Q16JV"), 22.0, H - 40.0, 0)
-    fix(first("SWD"), 58.0, H - 8.0, 90)
+    if any(B.parts[i].value == "Pico" for i in mg):
+        fix(first("Pico"), 40.0, H - 27.5, 180)          # its USB socket at the bottom edge
+    else:
+        fix(first("USB-C"), 30.0, H - 3.75, 0)
+        fix(first("RP2040"), 40.0, H - 40.0, 0)
+        e = Placer.extent(B.parts[first("RP2040")].footprint, 0)
+        P.boxes.append((40.0 + e[0] - 2.2, H - 40.0 + e[1] - 2.2, 40.0 + e[2] + 2.2, H - 40.0 + e[3] + 2.2))
+        fix(first("W25Q16JV"), 22.0, H - 40.0, 0)
+        fix(first("SWD"), 58.0, H - 8.0, 90)
     for j, i in enumerate(i for i in mg if B.parts[i].value == "74HC595"):
-        fix(i, 30.0 + (j % 4) * 10.0, 70.0 + (j // 4) * 16.0, 0)
+        # register j drives the chip selects of die row j: put it at the west end of that row
+        fix(i, host_w - 10.0, round(centres[min(8 * j, n - 1)][1] / 0.2) * 0.2, 0)
     rest = [i for i in range(len(B.parts)) if i not in pos]
     rest.sort(key=lambda i: (0 if B.parts[i].ref == "C" else 1, i))
     for i in rest:
@@ -709,7 +731,9 @@ def place_big(B: Board) -> Tuple[float, float]:
             px, py = pad_xy(B.parts[ai].footprint, an, ax, ay, ar)
             dx, dy = px - ax, py - ay
             d = math.hypot(dx, dy) or 1.0
-            ex = max(Placer.extent(B.parts[ai].footprint, ar)[2:]) + 1.5
+            fine = min(min(p.w, p.h) for p in B.parts[ai].footprint.pads) < 0.3
+            # fine-pitch parts keep a ring free for their pins' escape routes
+            ex = max(Placer.extent(B.parts[ai].footprint, ar)[2:]) + (3.0 if fine else 1.5)
             tx, ty = ax + dx / d * ex, ay + dy / d * ex
         else:
             tx, ty = 40.0, H / 2

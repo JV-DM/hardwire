@@ -41,8 +41,6 @@ def check_board(n, out):
             ends = [x for x in nets[f"LINK{k}_{s}"]]
             assert len(ends) == 2, (k, s, ends)
     assert len(nets["SCK"]) == n + 1 and len(nets["MISO"]) == n + 1
-    lk = pcb.link_route(B, {m: i + 1 for i, m in enumerate(B.nets())})
-    assert not lk["skipped"] and lk["straight"] + lk["turns"] == 66 * (n - 1), lk
     fo = pcb.fanout(B, {m: i + 1 for i, m in enumerate(B.nets())})
     assert not fo["failed"], fo
     pcb.write_project(os.path.join(out, B.name + ".kicad_pro"), B.name)
@@ -89,8 +87,11 @@ def check_big(n, out):
     assert not lk["skipped"] and lk["straight"] + lk["turns"] == 66 * (n - 1), lk
     fo = pcb.fanout(B, {m: i + 1 for i, m in enumerate(B.nets())})
     assert not fo["failed"], fo["failed"][:5]
+    from hardwire.board import gridroute
+    gr = gridroute.route_board(B, {m: i + 1 for i, m in enumerate(B.nets())}, skip=B.link_nets, log=lambda *a: None)
+    assert not gr["failed"], gr
     pcb.write_project(os.path.join(out, B.name + ".kicad_pro"), B.name)
-    pcb.write_pcb(B, os.path.join(out, B.name + ".kicad_pcb"), outer_gnd=True)
+    pcb.write_pcb(B, os.path.join(out, B.name + ".kicad_pcb"), B.grid_sexpr, outer_gnd=True)
     sch.write_sch(B, os.path.join(out, B.name + ".kicad_sch"), B.name)
     r = subprocess.run([flow.KICAD_PY, "-c", f"import pcbnew; b = pcbnew.LoadBoard({os.path.join(out, B.name + '.kicad_pcb')!r}); "
                         "print(len(b.GetFootprints()), b.GetCopperLayerCount())"], capture_output=True, text=True)
@@ -98,7 +99,8 @@ def check_big(n, out):
     par = flow.netlist_parity(out, B.name, B)
     assert par["mismatches"] == 0, par
     print(f"{n} dies on one board: {len(B.parts)} parts, {B.size[0]:.0f} x {B.size[1]:.0f} mm, 10 layers, "
-          f"{fo['vias']} plane vias, links aligned, schematic = board on {par['pins_checked']} pins")
+          f"{fo['vias']} plane vias, links aligned, {gr['routed']} nets grid-routed, "
+          f"schematic = board on {par['pins_checked']} pins")
 
 
 def check_firmware(model, tok):

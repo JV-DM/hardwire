@@ -106,10 +106,19 @@ def ses_to_kicad(ses_path: str, netcode: Dict[str, int]) -> (str, dict):
     return "\n".join(out), dict(segments=n_seg, vias=n_via)
 
 
-def dsn_exclude_planes(text: str, planes, layers=("F.Cu", "B.Cu")) -> str:
+def dsn_exclude_planes(text: str, planes, layers=("F.Cu", "B.Cu"), blocks=()) -> str:
     """plane nets are already finished by the fanout (pad -> stub -> via -> plane): take them out of
     the autorouter's job; their stubs and vias stay in its way as keepouts"""
     keep = []
+    # inside a BGA's supply core every ball is a plane ball: one keepout per layer for the whole
+    # block instead of thousands of via-sized ones (the autorouter slows down with each obstacle)
+    bl = [(x0 * 1000, -y1 * 1000, x1 * 1000, -y0 * 1000) for (x0, y0, x1, y1) in blocks]
+
+    def inside(x, y):
+        return any(a <= x <= c and b <= y <= d for a, b, c, d in bl)
+    for a, b, c, d in bl:
+        for lay in layers:
+            keep.append(f"    (keepout \"\" (rect {lay} {a:.1f} {b:.1f} {c:.1f} {d:.1f}))")
     for net in planes:
         q = re.escape(net)
         text = re.sub(r"\n\s*\(net " + q + r"\b\s*\(pins[^)]*\)\s*\)", "", text)
@@ -119,6 +128,8 @@ def dsn_exclude_planes(text: str, planes, layers=("F.Cu", "B.Cu")) -> str:
             v = [float(t) for t in m.group(3).split()]
             hw = float(m.group(2)) / 2
             for (x0, y0, x1, y1) in zip(v[0::2], v[1::2], v[2::2], v[3::2]):
+                if inside(x0, y0) and inside(x1, y1):
+                    continue
                 L = math.hypot(x1 - x0, y1 - y0) or 1.0
                 nx, ny = -(y1 - y0) / L * hw, (x1 - x0) / L * hw
                 ex, ey = (x1 - x0) / L * hw, (y1 - y0) / L * hw
@@ -126,6 +137,8 @@ def dsn_exclude_planes(text: str, planes, layers=("F.Cu", "B.Cu")) -> str:
                        (x1 + ex - nx, y1 + ey - ny), (x0 - ex - nx, y0 - ey - ny)]
                 keep.append(f"    (keepout \"\" (polygon {m.group(1)} 0 " + " ".join(f"{a:.1f} {b:.1f}" for a, b in pts) + "))")
         for m in re.finditer(r"\(via \S+\s+([-\d.]+) ([-\d.]+)\s*\(net " + q + r"\)[^\n]*\)", text):
+            if inside(float(m.group(1)), float(m.group(2))):
+                continue
             for lay in layers:
                 keep.append(f"    (keepout \"\" (circle {lay} {PCB.FANOUT_VIA * 1000:.0f} {m.group(1)} {m.group(2)}))")
         text = re.sub(r"\n\s*\(wire [^\n]*\(net " + q + r"\)[^\n]*", "", text)
@@ -137,10 +150,10 @@ def dsn_exclude_planes(text: str, planes, layers=("F.Cu", "B.Cu")) -> str:
 
 
 # ------------------------------------------------------------------ steps
-def route(out: str, name: str, B, jar: str, passes: int, timeout: int, rounds: int = 3) -> dict:
+def route(out: str, name: str, B, jar: str, passes: int, timeout: int, rounds: int = 3, fresh: bool = True) -> dict:
     """autoroute; while KiCad still finds unconnected pads, route again from the routed board
     (Freerouting keeps the existing wiring and works on what is left)"""
-    st = route_once(out, name, B, jar, passes, timeout, fresh=True)
+    st = route_once(out, name, B, jar, passes, timeout, fresh=fresh)
     pcbf = os.path.join(out, name + ".kicad_pcb")
     rpt = os.path.join(out, name + "_drc.rpt")
     for r in range(1, rounds):
@@ -166,8 +179,8 @@ def route_once(out: str, name: str, B, jar: str, passes: int, timeout: int, fres
     _pcbnew(f"b = pcbnew.LoadBoard({pcbf!r})\nassert pcbnew.ExportSpecctraDSN(b, {os.path.join(out, name + '.dsn')!r})", out)
     dsn = os.path.join(out, name + ".dsn")
     sig = [l for l, k in getattr(B, "stack", PCB.STACK4) if k == "signal"]
-    done = list(getattr(B, "planes", PCB.PLANES)) + list(getattr(B, "link_nets", []))
-    text = dsn_exclude_planes(open(dsn).read(), done, sig)
+    done = list(getattr(B, "planes", PCB.PLANES)) + list(getattr(B, "link_nets", [])) + list(getattr(B, "grid_done", []))
+    text = dsn_exclude_planes(open(dsn).read(), done, sig, getattr(B, "blocks", ()))
     open(dsn, "w").write(text)
     ses = os.path.join(out, name + ".ses")
     if os.path.exists(ses):
@@ -186,6 +199,8 @@ def route_once(out: str, name: str, B, jar: str, passes: int, timeout: int, fres
         raise RuntimeError("Freerouting produced no session (see freerouting.log)")
     netcode = {n: i + 1 for i, n in enumerate(B.nets())}
     routes, st = ses_to_kicad(ses, netcode)
+    if getattr(B, "pre_routes", ""):
+        routes = B.pre_routes + "\n" + routes
     B.routes = routes
     st["seconds"] = round(time.time() - t0)
     log = open(os.path.join(out, "freerouting.log")).read()
@@ -372,7 +387,27 @@ def build(spec: dict, out: str, jar: str = None, passes: int = 60, timeout: int 
     PCB.write_pcb(B, os.path.join(out, name + ".kicad_pcb"))
     SCH.write_sch(B, os.path.join(out, name + ".kicad_sch"), name)
     jar = jar or os.environ.get("FREEROUTING_JAR")
-    if jar:
+    if spec.get("big"):
+        # one big board: the grid router (Freerouting does not scale to tens of thousands of vias)
+        from . import gridroute
+        _log("route: grid router ...")
+        t1 = time.time()
+        st = gridroute.route_board(B, {n: i + 1 for i, n in enumerate(B.nets())}, skip=getattr(B, "link_nets", []),
+                                   log=_log)
+        st["seconds"] = round(time.time() - t1)
+        rep["route"] = st
+        B.routes = B.grid_sexpr
+        PCB.write_pcb(B, os.path.join(out, name + ".kicad_pcb"), B.routes, outer_gnd=True)
+        _log(f"route: {st['routed']}/{st['nets']} nets, {st['segments']} segments, {st['vias']} vias, "
+             f"{len(st['failed'])} failed {st['failed'][:8]} in {st['seconds']} s")
+        if st["failed"] and jar:
+            # the few nets the grid router could not finish (fine-pitch pins in a crowded corner):
+            # Freerouting, with everything else on the board fixed in its way
+            _log(f"route: Freerouting for {st['failed']} ...")
+            B.pre_routes = B.grid_sexpr
+            rest = route(out, name, B, jar, passes, timeout, fresh=False)
+            st["freerouting"] = rest
+    elif jar:
         _log("route: Freerouting ...")
         rep["route"] = route(out, name, B, jar, passes, timeout)
         _log(f"route: {rep['route']}")

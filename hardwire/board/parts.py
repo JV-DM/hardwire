@@ -160,6 +160,24 @@ def rp2040() -> Part:
                 "host bridge and board controller: USB to SPI, chip reset, power-good")
 
 
+PICO_PINS = ["GP0", "GP1", "GND", "GP2", "GP3", "GP4", "GP5", "GND", "GP6", "GP7", "GP8", "GP9", "GND", "GP10",
+             "GP11", "GP12", "GP13", "GND", "GP14", "GP15", "GP16", "GP17", "GND", "GP18", "GP19", "GP20", "GP21",
+             "GND", "GP22", "RUN", "GP26", "GP27", "AGND", "GP28", "ADC_VREF", "3V3", "3V3_EN", "GND", "VSYS", "VBUS"]
+
+
+def pico_module() -> Part:
+    """Raspberry Pi Pico soldered down by its castellated edge (21 x 51 mm, 2.54 mm pitch): the host
+    bridge of the big boards. Same RP2040 and firmware as the small boards, with its own flash,
+    crystal and USB; its 2.54 mm edge pads are far easier to route out than a 0.4 mm QFN."""
+    pads = []
+    for k in range(20):
+        pads.append(Pad(str(k + 1), -8.89, -24.13 + 2.54 * k, 3.2, 1.6, shape="rect"))
+        pads.append(Pad(str(40 - k), 8.89, -24.13 + 2.54 * k, 3.2, 1.6, shape="rect"))
+    return Part("U", "Pico", Footprint("RPi_Pico_SMD_castellated", pads, (21.0, 51.0)),
+                [(str(k + 1), nm) for k, nm in enumerate(PICO_PINS)], "SC0915",
+                "Raspberry Pi Pico (RP2040 module): host bridge, USB to SPI")
+
+
 def flash() -> Part:
     return Part("U", "W25Q16JV", soic8(), [("1", "CS_N"), ("2", "DO"), ("3", "WP_N"), ("4", "GND"), ("5", "DI"),
                                            ("6", "CLK"), ("7", "HOLD_N"), ("8", "VCC")],

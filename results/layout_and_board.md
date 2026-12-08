@@ -73,3 +73,27 @@ A 2-layer, 32-dim model with the generated engine (one bank, one head):
 The engine dominates the die: the weights of a model this small take 3% of it. Its wide
 arithmetic is what congests the router. Engine area and timing are therefore the next step,
 not the flow itself.
+
+## One board for Kimi K2: 32 dies
+
+`hardwire board --plan kimi-k2 --node n3 --wbits 2 -o kimi_board`
+
+![32-die Kimi K2 board, top copper](../docs/img/board-kimi-k2-32die-top.jpg)
+
+| item | result |
+|---|---|
+| board | 494 × 286 mm, 10 layers (signals on F.Cu, In2, In7, B.Cu) |
+| parts / nets | 792 parts, 2,220 nets; 32 dies in 35 × 35 mm, 673-ball BGAs |
+| chip-to-chip links | 2,046 nets laid down directly: 1,848 straight between neighbours, 198 round the row ends |
+| plane fan-out | 19,186 vias, no pad left out |
+| other nets | 139 nets (host bus, chip selects, trim, clocks) grid-routed in 13 s, none failed |
+| KiCad DRC | 0 violations, 0 unconnected pads |
+| schematic vs board | 0 mismatches over 23,226 pins |
+| copper | 25,158 track segments, 21,668 vias |
+| whole flow | 32 min on 2 cores, most of it KiCad's zone fill, DRC and renders |
+| speed estimate | about 2,290 tokens/s (64-lane link at 1.5 GHz, 2.42 µs per hop) |
+
+Freerouting was tried first. On this board it ran for hours without finishing a pass, and on an
+8-die cut it left most nets unrouted. Hence the direct link routing and the grid router.
+The die package, the regulator land pattern and the per-die PLL still need to come from the
+packaging house and the parts actually bought (see `docs/board.md`).

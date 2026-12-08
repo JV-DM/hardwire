@@ -57,13 +57,21 @@ This puts every die of a multi-chip plan on a single board. For Kimi K2 (n3, ter
   straight across a 14 mm channel to the next die, or around the row end at a turn.
   - `tests/test_board.py` checks that every lane of link out lands on the same row as the
     matching lane of the next die's link in.
+  - The links are routed directly, not by the autorouter. Outer-column balls run on F.Cu
+    straight out of the package; inner-column balls drop through a via between the two columns
+    and run on In2 at the same height. At a row end the lanes go round in nested U-turns, so
+    nothing crosses. For Kimi K2 that is 2,046 nets (1,848 straight, 198 round the turns), all
+    finished before the autorouter starts.
 - **Power per die.** Each die has its own 12 V → 0.75 V point-of-load module (20 A class) on its
   far side, with a trim resistor, bulk capacitors and its own core-supply island in the plane
   stack.
 - **Power in.** 12 V comes in on EPS 8-pin connectors, one per 24 A of load. A SIP module makes
   3.3 V.
-- **Host side.** The RP2040 picks dies through a chain of 74HC595 shift registers, one per 8
-  dies, and reads only the last die's done interrupt.
+- **Host side.** A Raspberry Pi Pico module (the same RP2040, with its own flash, crystal and
+  USB socket) is soldered down by its castellated edge. Its 2.54 mm pads route out easily, where
+  a bare 0.4 mm-pitch RP2040 jams the router on a board this size. It picks dies through a chain
+  of 74HC595 shift registers, one per row of 8 dies at the west end of that row, and reads only
+  the last die's done interrupt.
   - `hardwire board` writes `firmware/board_config.py` next to `main.py`, so the same firmware
     drives both kinds of board.
 - **Stack-up.** 10 layers:
@@ -78,6 +86,20 @@ clock, a forwarded clock and an asynchronous FIFO.
   about 2,290 tokens/s on this board, against 2,318 with the plan's idealised 112 Gb/s links.
 - **Simulated.** `tests/test_chiptop.py` runs 3 dies on this link, each on its own clock phase,
   bit-exact.
+
+**Routing.** Freerouting does not scale to this board (tens of thousands of fan-out vias: hours
+per pass, most nets left unrouted), so big boards use their own router:
+- the 2,046 link nets are laid down directly (above);
+- the rest (host bus, chip selects, trim, clocks: 139 nets for Kimi K2) go through
+  `hardwire/board/gridroute.py`, a maze router on a 0.2 mm grid over the four signal layers;
+  - every piece of copper already on the board is rasterised into per-layer "keep out" maps;
+    each cell remembers which net may use it, so a net can touch its own copper;
+  - the pins of bigger parts get a short corridor reserved straight out, so no other net runs
+    across the front of a pin row;
+  - a net that cannot reach a pin takes up the nets routed around its pins, goes first, and
+    they are routed again after it.
+- For Kimi K2 it routes all 139 nets in about 15 s, and KiCad's DRC then finds no violations
+  and no unconnected pads.
 
 **Before ordering.** The die package and the point-of-load module footprint are generic
 outlines. The real substrate ball map comes from your packaging house, and the module footprint

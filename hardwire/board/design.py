@@ -187,7 +187,7 @@ PLANES_BIG = {"GND": "In1.Cu", "+12V": "In5.Cu", "+3V3": "In8.Cu"}
 def build_big(spec: dict) -> Board:
     """every die of a big system on one board: dies in flip-chip BGAs on a snake grid (link out of
     one die straight into link in of the next), a 12 V point-of-load module per die for its core
-    supply, EPS 12 V inputs, an RP2040 host bridge whose chip selects go through 74HC595 shift
+    supply, EPS 12 V inputs, a Raspberry Pi Pico host bridge whose chip selects go through 74HC595 shift
     registers (one per 8 dies), and the last die's done interrupt.
     spec: name, dies, lanes, chip_w (W per die), core_v, clock_mhz (reference clock per die)"""
     n = spec["dies"]
@@ -206,47 +206,16 @@ def build_big(spec: dict) -> Board:
     r3 = B.add(PT.r78("3.3"), {"1": "+12V", "2": "GND", "3": "+3V3"}, "power")
     B.add(PT.cap("10uF", "0805"), {"1": "+12V", "2": "GND"}, "power", (r3, "1"))
     B.add(PT.cap("22uF", "0805"), {"1": "+3V3", "2": "GND"}, "power", (r3, "3"))
-    # ---------------- host bridge (USB data only; the board runs from 12 V)
-    usb = B.add(PT.usb_c(), {"A1": "GND", "B1": "GND", "A5": "CC1", "B5": "CC2", "A6": "USB_DP_C", "B6": "USB_DP_C",
-                             "A7": "USB_DM_C", "B7": "USB_DM_C", "S1": "GND"}, "mcu")
-    B.add(PT.res("5.1k"), {"1": "CC1", "2": "GND"}, "mcu", (usb, "A5"))
-    B.add(PT.res("5.1k"), {"1": "CC2", "2": "GND"}, "mcu", (usb, "B5"))
-    g = {"GPIO2": "SCK", "GPIO3": "MOSI", "GPIO4": "MISO", "GPIO5": "CHIP_RST_N", "GPIO25": "LED",
-         "GPIO6": "CS_SER", "GPIO7": "CS_SRCLK", "GPIO8": "CS_RCLK", "GPIO14": f"IRQ{n - 1}"}
-    mcu_nets = {}
-    for num, name in PT.RP2040_PINS.items():
-        net = {"IOVDD": "+3V3", "USB_VDD": "+3V3", "ADC_AVDD": "+3V3", "VREG_IN": "+3V3", "DVDD": "+1V1",
-               "VREG_VOUT": "+1V1", "GND": "GND", "TESTEN": "GND", "XIN": "XIN", "XOUT": "XOUT_R", "RUN": "RUN",
-               "SWCLK": "SWCLK", "SWDIO": "SWDIO", "USB_DM": "USB_DM", "USB_DP": "USB_DP",
-               "QSPI_SS": "QSPI_SS", "QSPI_SCLK": "QSPI_SCLK", "QSPI_SD0": "QSPI_SD0", "QSPI_SD1": "QSPI_SD1",
-               "QSPI_SD2": "QSPI_SD2", "QSPI_SD3": "QSPI_SD3"}.get(name, g.get(name))
-        if net:
-            mcu_nets[str(num)] = net
-    mcu = B.add(PT.rp2040(), mcu_nets, "mcu")
-    for num, name in PT.RP2040_PINS.items():
-        if name in ("IOVDD", "USB_VDD", "ADC_AVDD", "VREG_IN"):
-            B.add(PT.cap("100nF"), {"1": "+3V3", "2": "GND"}, "mcu", (mcu, str(num)))
-        if name == "DVDD":
-            B.add(PT.cap("100nF"), {"1": "+1V1", "2": "GND"}, "mcu", (mcu, str(num)))
-    B.add(PT.cap("1uF"), {"1": "+1V1", "2": "GND"}, "mcu", (mcu, "45"))
-    B.add(PT.res("27"), {"1": "USB_DP", "2": "USB_DP_C"}, "mcu", (mcu, "47"))
-    B.add(PT.res("27"), {"1": "USB_DM", "2": "USB_DM_C"}, "mcu", (mcu, "46"))
-    B.add(PT.res("10k"), {"1": "+3V3", "2": "RUN"}, "mcu", (mcu, "26"))
-    B.add(PT.push(), {"1": "RUN", "2": "GND"}, "mcu", (mcu, "26"))
-    fl = B.add(PT.flash(), {"1": "QSPI_SS", "2": "QSPI_SD1", "3": "QSPI_SD2", "4": "GND", "5": "QSPI_SD0",
-                            "6": "QSPI_SCLK", "7": "QSPI_SD3", "8": "+3V3"}, "mcu")
-    B.add(PT.cap("100nF"), {"1": "+3V3", "2": "GND"}, "mcu", (fl, "8"))
-    B.add(PT.res("10k"), {"1": "+3V3", "2": "QSPI_SS"}, "mcu", (fl, "1"))
-    B.add(PT.res("1k"), {"1": "QSPI_SS", "2": "BOOTSEL"}, "mcu", (fl, "1"))
-    B.add(PT.push(), {"1": "BOOTSEL", "2": "GND"}, "mcu", (fl, "1"))
-    xt = B.add(PT.crystal(), {"1": "XIN", "2": "GND", "3": "XOUT", "4": "GND"}, "mcu", (mcu, "20"))
-    B.add(PT.res("1k"), {"1": "XOUT_R", "2": "XOUT"}, "mcu", (xt, "3"))
-    B.add(PT.cap("15pF"), {"1": "XIN", "2": "GND"}, "mcu", (xt, "1"))
-    B.add(PT.cap("15pF"), {"1": "XOUT", "2": "GND"}, "mcu", (xt, "3"))
-    B.add(PT.res("330"), {"1": "LED", "2": "LED_A"}, "mcu", (mcu, "37"))
-    B.add(PT.led(), {"1": "GND", "2": "LED_A"}, "mcu", (mcu, "37"))
-    B.add(PT.pin_header(3, name="SWD"), {"1": "SWCLK", "2": "GND", "3": "SWDIO"}, "mcu")
-    B.add(PT.res("10k"), {"1": "+3V3", "2": "CHIP_RST_N"}, "mcu", (mcu, "7"))
+    # ---------------- host bridge: a Raspberry Pi Pico module (USB on the module), fed 3.3 V on VSYS
+    g = {"GP2": "SCK", "GP3": "MOSI", "GP4": "MISO", "GP5": "CHIP_RST_N", "GP6": "CS_SER", "GP7": "CS_SRCLK",
+         "GP8": "CS_RCLK", "GP14": f"IRQ{n - 1}"}
+    pico = PT.pico_module()
+    pn = {num: (g.get(nm) or {"GND": "GND", "AGND": "GND", "VSYS": "+3V3"}.get(nm)) for num, nm in pico.pins}
+    mcu = B.add(pico, {k: v for k, v in pn.items() if v}, "mcu")
+    vs = next(num for num, nm in pico.pins if nm == "VSYS")
+    B.add(PT.cap("10uF", "0805"), {"1": "+3V3", "2": "GND"}, "mcu", (mcu, vs))
+    rst = next(num for num, nm in pico.pins if nm == "GP5")
+    B.add(PT.res("10k"), {"1": "+3V3", "2": "CHIP_RST_N"}, "mcu", (mcu, rst))
     # chip selects: 74HC595 chain, die k on output k % 8 of register k // 8
     ser = "CS_SER"
     qn = ["QA", "QB", "QC", "QD", "QE", "QF", "QG", "QH"]
