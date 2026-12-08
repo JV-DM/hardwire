@@ -41,6 +41,8 @@ def check_board(n, out):
             ends = [x for x in nets[f"LINK{k}_{s}"]]
             assert len(ends) == 2, (k, s, ends)
     assert len(nets["SCK"]) == n + 1 and len(nets["MISO"]) == n + 1
+    lk = pcb.link_route(B, {m: i + 1 for i, m in enumerate(B.nets())})
+    assert not lk["skipped"] and lk["straight"] + lk["turns"] == 66 * (n - 1), lk
     fo = pcb.fanout(B, {m: i + 1 for i, m in enumerate(B.nets())})
     assert not fo["failed"], fo
     pcb.write_project(os.path.join(out, B.name + ".kicad_pro"), B.name)
@@ -83,6 +85,8 @@ def check_big(n, out):
             assert abs(pads[(a.refdes, ta[s])]["y"] - pads[(b.refdes, rb["rx" + s[2:]])]["y"]) < 1e-6
     regs = [p for p in B.parts if p.value == "74HC595"]
     assert len(regs) == -(-n // 8)
+    lk = pcb.link_route(B, {m: i + 1 for i, m in enumerate(B.nets())})
+    assert not lk["skipped"] and lk["straight"] + lk["turns"] == 66 * (n - 1), lk
     fo = pcb.fanout(B, {m: i + 1 for i, m in enumerate(B.nets())})
     assert not fo["failed"], fo["failed"][:5]
     pcb.write_project(os.path.join(out, B.name + ".kicad_pro"), B.name)

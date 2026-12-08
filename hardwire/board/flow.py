@@ -106,7 +106,7 @@ def ses_to_kicad(ses_path: str, netcode: Dict[str, int]) -> (str, dict):
     return "\n".join(out), dict(segments=n_seg, vias=n_via)
 
 
-def dsn_exclude_planes(text: str, planes) -> str:
+def dsn_exclude_planes(text: str, planes, layers=("F.Cu", "B.Cu")) -> str:
     """plane nets are already finished by the fanout (pad -> stub -> via -> plane): take them out of
     the autorouter's job; their stubs and vias stay in its way as keepouts"""
     keep = []
@@ -126,7 +126,7 @@ def dsn_exclude_planes(text: str, planes) -> str:
                        (x1 + ex - nx, y1 + ey - ny), (x0 - ex - nx, y0 - ey - ny)]
                 keep.append(f"    (keepout \"\" (polygon {m.group(1)} 0 " + " ".join(f"{a:.1f} {b:.1f}" for a, b in pts) + "))")
         for m in re.finditer(r"\(via \S+\s+([-\d.]+) ([-\d.]+)\s*\(net " + q + r"\)[^\n]*\)", text):
-            for lay in ("F.Cu", "B.Cu"):
+            for lay in layers:
                 keep.append(f"    (keepout \"\" (circle {lay} {PCB.FANOUT_VIA * 1000:.0f} {m.group(1)} {m.group(2)}))")
         text = re.sub(r"\n\s*\(wire [^\n]*\(net " + q + r"\)[^\n]*", "", text)
         text = re.sub(r"\n\s*\(via [^\n]*\(net " + q + r"\)[^\n]*", "", text)
@@ -157,12 +157,17 @@ def route(out: str, name: str, B, jar: str, passes: int, timeout: int, rounds: i
 
 
 def route_once(out: str, name: str, B, jar: str, passes: int, timeout: int, fresh: bool) -> dict:
+    # Freerouting spends most of its time on the route optimisation after routing; on a big board
+    # one optimisation pass is enough (-oit: stop once a pass improves less than this many percent)
+    extra = ["-oit", "100"] if getattr(B, "big", False) else []
     pcbf = os.path.join(out, name + ".kicad_pcb")
     # the board as the autorouter must see it: no outer ground pours (they would read as planes)
     PCB.write_pcb(B, pcbf, "" if fresh else getattr(B, "routes", ""))
     _pcbnew(f"b = pcbnew.LoadBoard({pcbf!r})\nassert pcbnew.ExportSpecctraDSN(b, {os.path.join(out, name + '.dsn')!r})", out)
     dsn = os.path.join(out, name + ".dsn")
-    text = dsn_exclude_planes(open(dsn).read(), getattr(B, "planes", PCB.PLANES))
+    sig = [l for l, k in getattr(B, "stack", PCB.STACK4) if k == "signal"]
+    done = list(getattr(B, "planes", PCB.PLANES)) + list(getattr(B, "link_nets", []))
+    text = dsn_exclude_planes(open(dsn).read(), done, sig)
     open(dsn, "w").write(text)
     ses = os.path.join(out, name + ".ses")
     if os.path.exists(ses):
@@ -172,10 +177,10 @@ def route_once(out: str, name: str, B, jar: str, passes: int, timeout: int, fres
         # Freerouting 1.x honours -mp (pass limit) but needs a display: run it under Xvfb when present
         if shutil.which("xvfb-run") and re.search(r"freerouting-1\.", os.path.basename(jar)):
             cmd = ["xvfb-run", "-a", "java", "-Xmx2g", "-jar", jar, "-de", name + ".dsn", "-do", name + ".ses",
-                   "-mp", str(passes)]
+                   "-mp", str(passes)] + extra
         else:
             cmd = ["java", "-Xmx2g", "-jar", jar, "--gui.enabled=false", "-de", name + ".dsn", "-do", name + ".ses",
-                   "-mp", str(passes)]
+                   "-mp", str(passes)] + extra
         subprocess.run(cmd, cwd=out, stdout=lg, stderr=subprocess.STDOUT, timeout=timeout)
     if not os.path.exists(ses):
         raise RuntimeError("Freerouting produced no session (see freerouting.log)")
@@ -356,6 +361,10 @@ def build(spec: dict, out: str, jar: str = None, passes: int = 60, timeout: int 
     rep["layers"] = len(getattr(B, "stack", PCB.STACK4))
     rep["parts"] = len(B.parts)
     rep["nets"] = len(B.nets())
+    if spec.get("big"):
+        rep["links"] = PCB.link_route(B, {n: i + 1 for i, n in enumerate(B.nets())})
+        _log(f"links: {rep['links']['straight']} straight, {rep['links']['turns']} round the row ends, "
+             f"{len(rep['links']['skipped'])} left to the autorouter")
     rep["fanout"] = PCB.fanout(B, {n: i + 1 for i, n in enumerate(B.nets())})
     _log(f"fanout: {rep['fanout']}")
     _log(f"design: {len(B.parts)} parts, {len(B.nets())} nets, {W:.0f} x {H:.0f} mm, dies in {rep['package']}")

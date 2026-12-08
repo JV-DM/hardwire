@@ -270,6 +270,7 @@ def write_pcb(B: Board, path: str, routes: str = "", outer_gnd: bool = False):
     if outer_gnd:
         out.append(zone("GND", netcode["GND"], "F.Cu", (e, e, W - e, H - e), solid=True))
         out.append(zone("GND", netcode["GND"], "B.Cu", (e, e, W - e, H - e), solid=True))
+    out.append(getattr(B, "link_sexpr", ""))
     out.append(getattr(B, "fanout_sexpr", ""))
     out.append(routes)
     out.append(")")
@@ -332,6 +333,114 @@ def _seg_rect_dist(x0, y0, x1, y1, r, n=12):
     return min(_rect_dist(x0 + (x1 - x0) * t / n, y0 + (y1 - y0) * t / n, r) for t in range(n + 1))
 
 
+def link_route(B: Board, netcode: Dict[str, int], layer_inner: str = "In2.Cu", lane_pitch: float = 0.4) -> dict:
+    """the chip-to-chip links, routed directly (before the fanout and the autorouter): every link
+    net joins two balls in the outer two columns of neighbouring dies. Outer-column balls run on
+    F.Cu straight out of the package; inner-column balls drop through a via between the two
+    columns (half a pitch down) and run on an inner layer at the same height. Neighbours in a row
+    face each other, so the tracks are straight; at a row end the two dies sit one above the other
+    with their link sides facing the turn channel, and the lanes go round in nested U-turns (the
+    pair with the widest span outermost), so nothing crosses."""
+    chip = B.spec.get("chip_name", "hardwire")
+    allp = _abs_pads(B)
+    count = {}
+    for q in allp:
+        if q["net"]:
+            count[q["net"]] = count.get(q["net"], 0) + 1
+    pads = [q for q in allp if B.parts[q["i"]].value == chip and q["net"]]
+    planes = getattr(B, "planes", PLANES)
+    by = {}
+    for q in pads:
+        by.setdefault(q["net"], []).append(q)
+    tw = RULES["track"]
+    out, vias, segs = [], [], []
+    hops = {}
+    for net, qs in by.items():
+        if net in planes or len(qs) != 2 or qs[0]["i"] == qs[1]["i"] or count[net] != 2:
+            continue
+        hops.setdefault(tuple(sorted((qs[0]["i"], qs[1]["i"]))), []).append((net, qs[0], qs[1]))
+
+    def seg(x0, y0, x1, y1, layer, net):
+        segs.append((x0, y0, x1, y1, layer, net))
+        out.append(f'  (segment (start {x0:.4f} {y0:.4f}) (end {x1:.4f} {y1:.4f}) (width {tw}) (layer "{layer}") '
+                   f'(net {netcode[net]}) (tstamp {_u()}))')
+
+    def via(x, y, net):
+        vias.append((x, y, net))
+        out.append(f'  (via (at {x:.4f} {y:.4f}) (size {FANOUT_VIA}) (drill {FANOUT_DRILL}) (layers "F.Cu" "B.Cu") '
+                   f'(net {netcode[net]}) (tstamp {_u()}))')
+
+    def side(q):                                   # +1 / -1: which way is out of the package
+        return 1.0 if q["x"] > q["cx"] else -1.0
+
+    def edge_ball(q, pt, off):
+        return abs(abs(q["x"] - q["cx"]) - off) < 0.25 * pt
+
+    def start(q, pt, off, net):
+        """(x, y, layer) where the track leaves this ball"""
+        if edge_ball(q, pt, off):
+            return q["x"], q["y"], "F.Cu"
+        vx, vy = q["x"] + side(q) * pt / 2, q["y"] + pt / 2
+        seg(q["x"], q["y"], vx, vy, "F.Cu", net)
+        via(vx, vy, net)
+        return vx, vy, layer_inner
+    n_straight = n_turn = 0
+    skipped = []
+    for (ia, ib), nets in hops.items():
+        fp = B.parts[ia].footprint
+        pt = getattr(fp, "pitch", 1.0)
+        off = max(abs(p.x) for p in fp.pads)
+        if any(not (abs(abs(a["x"] - a["cx"]) - off) < 1.25 * pt and abs(abs(b["x"] - b["cx"]) - off) < 1.25 * pt)
+               for _, a, b in nets):
+            skipped += [n for n, _, _ in nets]
+            continue
+        straight = all(abs(a["y"] - b["y"]) < 1e-3 and side(a) != side(b) for _, a, b in nets)
+        if straight:
+            for net, a, b in nets:
+                xa, ya, la = start(a, pt, off, net)
+                xb, yb, lb = start(b, pt, off, net)
+                seg(xa, ya, xb, yb, la, net)
+                n_straight += 1
+            continue
+        if not all(side(a) == side(b) for _, a, b in nets):
+            skipped += [n for n, _, _ in nets]
+            continue
+        s = side(nets[0][1])
+        edge = nets[0][1]["cx"] + s * off
+        for layer_want in ("F.Cu", layer_inner):
+            group = []
+            for net, a, b in nets:
+                if (layer_want == "F.Cu") == edge_ball(a, pt, off):
+                    group.append((net, a, b))
+            ends = []
+            for net, a, b in group:
+                xa, ya, la = start(a, pt, off, net)
+                xb, yb, lb = start(b, pt, off, net)
+                ends.append((abs(ya - yb), net, xa, ya, xb, yb, la))
+            for k, (span, net, xa, ya, xb, yb, la) in enumerate(sorted(ends)):
+                xv = edge + s * (1.5 + k * lane_pitch)
+                seg(xa, ya, xv, ya, la, net)
+                seg(xv, ya, xv, yb, la, net)
+                seg(xv, yb, xb, yb, la, net)
+                n_turn += 1
+    B.link_sexpr = "\n".join(out)
+    B.link_geom = (vias, segs)
+    B.link_nets = sorted({n for nets in hops.values() for n, _, _ in nets} - set(skipped))
+    return dict(straight=n_straight, turns=n_turn, vias=len(vias), skipped=skipped)
+
+
+def _pt_seg(px, py, x0, y0, x1, y1):
+    dx, dy = x1 - x0, y1 - y0
+    L2 = dx * dx + dy * dy
+    t = 0.0 if L2 == 0 else max(0.0, min(1.0, ((px - x0) * dx + (py - y0) * dy) / L2))
+    return math.hypot(px - x0 - t * dx, py - y0 - t * dy)
+
+
+def _seg_seg(a, b, n=16):
+    return min(min(_pt_seg(a[0] + (a[2] - a[0]) * t / n, a[1] + (a[3] - a[1]) * t / n, *b[:4]) for t in range(n + 1)),
+               min(_pt_seg(b[0] + (b[2] - b[0]) * t / n, b[1] + (b[3] - b[1]) * t / n, *a[:4]) for t in range(n + 1)))
+
+
 def fanout(B: Board, netcode: Dict[str, int]):
     """a via next to every SMD pad of a plane net (GND -> In1, +3V3 -> In2), with a short stub;
     exposed pads get a grid of vias inside the pad. The autorouter then only routes signals."""
@@ -365,6 +474,16 @@ def fanout(B: Board, netcode: Dict[str, int]):
                     yield it
     for q in pads:
         add(grid_p, q, q["x"] - q["hw"], q["y"] - q["hh"], q["x"] + q["hw"], q["y"] + q["hh"])
+    # wiring already in place (the chip-to-chip links): vias block every layer, F.Cu tracks block stubs
+    grid_l = {}
+    lvias, lsegs = getattr(B, "link_geom", ([], []))
+    for (x, y, net) in lvias:
+        add(grid_v, (x, y, net), x - vr, y - vr, x + vr, y + vr)
+    for (x0, y0, x1, y1, layer, net) in lsegs:
+        st = (x0, y0, x1, y1, net)
+        add(grid_s, st, min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+        if layer == "F.Cu":
+            add(grid_l, st, min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
     eps = {}
     for q in pads:
         if q["hw"] > 1.0 and q["hh"] > 1.0 and q["net"]:
@@ -410,6 +529,9 @@ def fanout(B: Board, netcode: Dict[str, int]):
                 return False
         for (ux, uy, un) in near(grid_v, bx0, by0, bx1, by1):
             if un != net and _seg_rect_dist(x0, y0, x1, y1, dict(x=ux, y=uy, hw=vr, hh=vr)) < cl + tw / 2:
+                return False
+        for sg in near(grid_l, bx0, by0, bx1, by1):
+            if sg[4] != net and _seg_seg((x0, y0, x1, y1), sg) < cl + tw / 2 + RULES["track"] / 2:
                 return False
         return True
 
@@ -599,9 +721,38 @@ def place_big(B: Board) -> Tuple[float, float]:
     B.zones = [("GND", "In1.Cu", (e, e, W - e, H - e)), ("GND", "In3.Cu", (e, e, W - e, H - e)),
                ("GND", "In6.Cu", (e, e, W - e, H - e)), ("+12V", "In5.Cu", (e, e, W - e, H - e)),
                ("+3V3", "In8.Cu", (e, e, W - e, H - e))]
+    # core islands: the die, its regulator and every core-supply cap, with a margin
+    vpads = {}
+    for q in _abs_pads(B):
+        if q["net"] and q["net"].startswith("VCORE"):
+            vpads.setdefault(q["net"], []).append(q)
+    boxes = []
     for k, (x, y, r) in enumerate(centres):
-        y0 = y - cs / 2 - 18.5 if r % 2 == 0 else y - cs / 2 - 1.0
-        y1 = y + cs / 2 + 1.0 if r % 2 == 0 else y + cs / 2 + 18.5
-        B.zones.append((f"VCORE{k}", "In4.Cu", (round(x - cs / 2 - 1.0, 2), round(y0, 2),
-                                                 round(x + cs / 2 + 1.0, 2), round(y1, 2))))
+        qs = vpads.get(f"VCORE{k}", [])
+        m = 3.0
+        x0 = min([x - cs / 2 - 1.0] + [q["x"] - q["hw"] - m for q in qs])
+        x1 = max([x + cs / 2 + 1.0] + [q["x"] + q["hw"] + m for q in qs])
+        y0 = min([y - cs / 2 - 1.0] + [q["y"] - q["hh"] - m for q in qs])
+        y1 = max([y + cs / 2 + 1.0] + [q["y"] + q["hh"] + m for q in qs])
+        box = (round(max(x0, e), 2), round(max(y0, e), 2), round(min(x1, W - e), 2), round(min(y1, H - e), 2))
+        boxes.append(list(box))
+    # neighbouring islands that would overlap (two regulators back to back between rows) are
+    # split half way along the axis where they overlap least
+    for a in range(len(boxes)):
+        for b in range(a + 1, len(boxes)):
+            A, Bx = boxes[a], boxes[b]
+            ox = min(A[2], Bx[2]) - max(A[0], Bx[0]) + 0.5
+            oy = min(A[3], Bx[3]) - max(A[1], Bx[1]) + 0.5
+            if ox <= 0 or oy <= 0:
+                continue
+            if oy <= ox:
+                lo, hi = (A, Bx) if A[1] < Bx[1] else (Bx, A)
+                mid = (lo[3] + hi[1]) / 2
+                lo[3], hi[1] = round(mid - 0.25, 2), round(mid + 0.25, 2)
+            else:
+                lo, hi = (A, Bx) if A[0] < Bx[0] else (Bx, A)
+                mid = (lo[2] + hi[0]) / 2
+                lo[2], hi[0] = round(mid - 0.25, 2), round(mid + 0.25, 2)
+    for k, box in enumerate(boxes):
+        B.zones.append((f"VCORE{k}", "In4.Cu", tuple(box)))
     return W, H
