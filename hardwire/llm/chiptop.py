@@ -236,6 +236,74 @@ module llm_link_rx #(parameter FB = 8, parameter L = 4)(input wire clk, input wi
   end
 endmodule
 
+
+// ---------------------------------------------------------------- fast link: one L-bit beat per clock
+// The sender forwards its clock inverted (tx_strobe = ~clk): data launched on the sender's rising
+// edge is captured by the receiver on the forwarded edge in the middle of the data eye. An 8-entry
+// asynchronous FIFO (Gray-coded pointers) carries the beats into the receiver's own clock, so the
+// dies need the same frequency (within the FIFO's slack), not the same phase.
+module llm_link_tx_fast #(parameter FB = 8, parameter L = 4)(input wire clk, input wire rst_n, input wire go,
+    input wire [FB-1:0] frame, output wire strobe, output reg valid, output reg [L-1:0] d, output wire busy);
+  localparam NB = (FB + L - 1) / L;
+  reg [NB*L-1:0] sh; reg [15:0] beat;
+  assign strobe = ~clk;
+  assign busy = valid;
+  always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin sh <= 0; beat <= 0; valid <= 0; d <= 0; end
+    else if (!valid) begin
+      if (go) begin
+        d <= frame[L-1:0];
+        sh <= {{(NB*L-FB){1'b0}}, frame} >> L;
+        beat <= 1; valid <= 1;
+      end
+    end else if (beat == NB) begin
+      valid <= 0;
+    end else begin
+      d <= sh[L-1:0]; sh <= sh >> L; beat <= beat + 1;
+    end
+  end
+endmodule
+
+module llm_link_rx_fast #(parameter FB = 8, parameter L = 4)(input wire clk, input wire rst_n,
+    input wire strobe, input wire valid, input wire [L-1:0] d, output reg [FB-1:0] frame, output reg got);
+  localparam NB = (FB + L - 1) / L;
+  // ---- forwarded-clock side: capture, mark the first beat of a frame, push
+  reg [L:0] mem [0:7];
+  reg [3:0] wb, wg; reg vprev;
+  always @(posedge strobe or negedge rst_n) begin
+    if (!rst_n) begin wb <= 0; wg <= 0; vprev <= 0; end
+    else begin
+      vprev <= valid;
+      if (valid) begin
+        mem[wb[2:0]] <= {valid & ~vprev, d};
+        wb <= wb + 1; wg <= (wb + 1) ^ ((wb + 1) >> 1);
+      end
+    end
+  end
+  // ---- core-clock side: pop one beat per clock, assemble the frame
+  reg [3:0] wg1, wg2, rb; reg [NB*L-1:0] sh; reg [15:0] beat;
+  wire [3:0] rg = rb ^ (rb >> 1);
+  wire [L:0] q = mem[rb[2:0]];
+  always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin wg1 <= 0; wg2 <= 0; rb <= 0; sh <= 0; beat <= 0; frame <= 0; got <= 0; end
+    else begin
+      wg1 <= wg; wg2 <= wg1;
+      got <= 0;
+      if (rg != wg2) begin
+        rb <= rb + 1;
+        if (q[L] || beat == 0) begin
+          sh <= {q[L-1:0], sh[NB*L-1:L]}; beat <= 1;
+          if (NB == 1) begin frame <= {q[L-1:0], sh[NB*L-1:L]}; got <= 1; beat <= 0; end
+        end else begin
+          sh <= {q[L-1:0], sh[NB*L-1:L]};
+          if (beat == NB - 1) begin frame <= {q[L-1:0], sh[NB*L-1:L]}; got <= 1; beat <= 0; end
+          else beat <= beat + 1;
+        end
+      end
+    end
+  end
+endmodule
+
 // ---------------------------------------------------------------- engine + host port + link
 module llm_soc #(parameter MEMDIR = "./")(
   input wire clk, input wire rst_n,
@@ -257,9 +325,9 @@ module llm_soc #(parameter MEMDIR = "./")(
     .x_in(x_r), .x_out(x_out), .a_in(a_r), .a_out(a_out), .best_in(best_r), .besti_in(besti_r));
   wire [FB-1:0] rx_frame; wire rx_got, tx_busy;
   reg tx_go;
-  llm_link_rx #(.FB(FB), .L(@LANES@)) rx(.clk(clk), .rst_n(rst_n), .strobe(rx_strobe), .valid(rx_valid), .d(rx_d),
+  @LINKRX@ #(.FB(FB), .L(@LANES@)) rx(.clk(clk), .rst_n(rst_n), .strobe(rx_strobe), .valid(rx_valid), .d(rx_d),
     .frame(rx_frame), .got(rx_got));
-  llm_link_tx #(.FB(FB), .L(@LANES@)) tx(.clk(clk), .rst_n(rst_n), .go(tx_go),
+  @LINKTX@ #(.FB(FB), .L(@LANES@)) tx(.clk(clk), .rst_n(rst_n), .go(tx_go),
     .frame({pos_r, tok_r, tok_out, best_logit, x_out, a_out}), .strobe(tx_strobe), .valid(tx_valid), .d(tx_d), .busy(tx_busy));
   assign irq = done_f;
   always @* begin
@@ -273,7 +341,7 @@ module llm_soc #(parameter MEMDIR = "./")(
       8'h06: rdata = best_logit[31:0];
       8'h07: rdata = {{16{best_logit[47]}}, best_logit[47:32]};
       8'h08: rdata = cyc_last;
-      8'h09: rdata = {8'd@LANES@, 8'd0, 16'd@DIM@};
+      8'h09: rdata = {8'd@LANES@, 8'd@FAST@, 16'd@DIM@};
       8'h0A: rdata = FB;
       default: rdata = 32'd0;
     endcase
@@ -314,10 +382,14 @@ def frame_bits(rep: Dict) -> int:
     return rep["POSW"] + 2 * rep["TOKW"] + 48 + rep["DIM"] * rep["XW"] + rep["DIM"] * rep["AB"]
 
 
-def gen_soc(rep: Dict, lanes: int = 4) -> str:
+def gen_soc(rep: Dict, lanes: int = 4, fast: bool = False) -> str:
+    """fast=False: beats of 4 core clocks sampled through synchronizers (any phase, slow);
+    fast=True: one beat per clock with a forwarded clock and an asynchronous FIFO"""
     s = SOC
     for k, v in dict(LANES=lanes, POSW=rep["POSW"], TOKW=rep["TOKW"], DIM=rep["DIM"], XW=rep["XW"],
-                     AB=rep["AB"], ID=f"{ID:08x}").items():
+                     AB=rep["AB"], ID=f"{ID:08x}", FAST=int(fast),
+                     LINKRX="llm_link_rx_fast" if fast else "llm_link_rx",
+                     LINKTX="llm_link_tx_fast" if fast else "llm_link_tx").items():
         s = s.replace(f"@{k}@", str(v))
     return s
 
@@ -393,16 +465,24 @@ module sg13g2_IOPadIOVss(); endmodule
 """
 
 
-def write_top(out: str, im, lanes: int = 4, platform_dir: str = None) -> Dict:
+def link_seconds(fb: int, lanes: int, fast: bool, f_hz: float, latency_ns: float = 20.0) -> float:
+    """time for one frame to cross one link: beats (one per clock when fast, one per 4 clocks
+    otherwise) plus synchronizer / FIFO latency and the wire"""
+    beats = -(-fb // lanes)
+    return beats * (1 if fast else 4) / f_hz + (4 / f_hz) + latency_ns * 1e-9
+
+
+def write_top(out: str, im, lanes: int = 4, platform_dir: str = None, fast: bool = False) -> Dict:
     """write chip_top.v (soc + pads + memories) and sim_models.v next to engine.v; returns a summary"""
     from .engine_rtl import engine_params
     rep = engine_params(im.params)
     cat = sram_catalog(platform_dir) if platform_dir else []
     mem_v, macros, sims = gen_memories(rep, cat)
     open(os.path.join(out, "chip_top.v"), "w").write(
-        "// generated by hardwire.llm.chiptop\n" + mem_v + gen_soc(rep, lanes) + gen_pads(rep, lanes))
+        "// generated by hardwire.llm.chiptop\n" + mem_v + gen_soc(rep, lanes, fast) + gen_pads(rep, lanes))
     open(os.path.join(out, "sim_models.v"), "w").write(IO_SIM + sims)
-    return dict(sram_macros=macros, frame_bits=frame_bits(rep), lanes=lanes, pads=pad_list(lanes), rep=rep)
+    return dict(sram_macros=macros, frame_bits=frame_bits(rep), lanes=lanes, fast_link=fast, pads=pad_list(lanes),
+                rep=rep)
 
 
 # ------------------------------------------------------------------ board-level simulation
@@ -488,7 +568,7 @@ def _die_inst(k, n, lanes, memdir):
           ", ".join(f".rx_d{i}(dl[{k}][{i}])" for i in range(lanes)))
     tx = (f".tx_strobe(st[{k + 1}]), .tx_valid(vl[{k + 1}]), " +
           ", ".join(f".tx_d{i}(dl[{k + 1}][{i}])" for i in range(lanes)))
-    return (f"  d{k}_chip_top #(.MEMDIR(\"{memdir}\")) die{k} (.clk(clk), .rst_n(rst_n), .sck(sck), .cs_n(cs_n[{k}]), "
+    return (f"  d{k}_chip_top #(.MEMDIR(\"{memdir}\")) die{k} (.clk(dclk[{k}]), .rst_n(rst_n), .sck(sck), .cs_n(cs_n[{k}]), "
             f".mosi(mosi), .miso(miso), .irq(irq[{k}]), {rx}, {tx});")
 
 
@@ -502,12 +582,13 @@ def prefix_modules(text: str, prefix: str) -> str:
     return pat.sub(lambda m: f"{prefix}_{m.group(1)}", text)
 
 
-def prepare_die(d: str, im, lanes: int = 4, platform_dir: str = None, mask_rom: bool = False) -> Dict:
+def prepare_die(d: str, im, lanes: int = 4, platform_dir: str = None, mask_rom: bool = False,
+                fast: bool = False) -> Dict:
     """write everything one die needs next to its images in folder d: engine, chip top, ROM banks"""
     from .engine_rtl import gen_engine
     from ..rom.emit import emit, emit_tables
     open(os.path.join(d, "llm_engine.v"), "w").write(gen_engine(im.params))
-    info = write_top(d, im, lanes, platform_dir)
+    info = write_top(d, im, lanes, platform_dir, fast)
     files = ["llm_engine.v", "chip_top.v"]
     if mask_rom:
         e = emit(im, os.path.join(d, "rom"), gds=False)
@@ -518,7 +599,7 @@ def prepare_die(d: str, im, lanes: int = 4, platform_dir: str = None, mask_rom: 
 
 
 def simulate_board(out: str, ims, die_dirs, prompt, steps, stop=1, lanes=4, platform_dir=None,
-                   mask_rom=False, timeout=6 * 3600):
+                   mask_rom=False, timeout=6 * 3600, fast=False, phase_ns=0.0):
     """N dies of chip_top (pads included) on one board: daisy-chained links, one SPI bus with a chip
     select per die, driven by the transactions the board firmware uses. Returns rows of
     dict(pos, cycles per die, tok, best)."""
@@ -531,7 +612,7 @@ def simulate_board(out: str, ims, die_dirs, prompt, steps, stop=1, lanes=4, plat
         defs += ["-DMASK_ROM", "-DMASK_ROM_TABLES"]
     sims = set()
     for k, (im, d) in enumerate(zip(ims, die_dirs)):
-        info = prepare_die(d, im, lanes, platform_dir, mask_rom)
+        info = prepare_die(d, im, lanes, platform_dir, mask_rom, fast)
         text = "\n".join(open(os.path.join(d, f)).read() for f in info["files"])
         open(os.path.join(out, f"die{k}_all.v"), "w").write(prefix_modules(text, f"d{k}"))
         srcs.append(f"die{k}_all.v")
@@ -540,7 +621,11 @@ def simulate_board(out: str, ims, die_dirs, prompt, steps, stop=1, lanes=4, plat
     P0 = ims[0].params
     tokw = max(1, (P0["VOCAB"] - 1).bit_length())
     dies = [_die_inst(k, n, lanes, os.path.relpath(die_dirs[k], out) + "/") for k in range(n)]
-    tb = BOARD_TB.replace("@DIES@", "\n".join(dies))
+    # every die runs on its own copy of the clock, shifted by k * phase_ns (board skew, own PLLs)
+    clocks = [f"  wire [{n - 1}:0] dclk;"] + [
+        f"  assign #({k * phase_ns:.3f}) dclk[{k}] = clk;" if k * phase_ns else f"  assign dclk[{k}] = clk;"
+        for k in range(n)]
+    tb = BOARD_TB.replace("@DIES@", "\n".join(clocks + dies))
     for k_, v in dict(N=n, L=lanes, TOKW=tokw, PLEN=len(prompt), STEPS=steps, STOP=stop, ID=f"{ID:08x}").items():
         tb = tb.replace(f"@{k_}@", str(v))
     open(os.path.join(out, "tb_board.v"), "w").write(tb)

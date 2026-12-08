@@ -1,6 +1,7 @@
 """Board compiler checks that need KiCad but no autorouter (seconds, not minutes):
 
   * the circuit for 1, 2 and 4 dies: every chip pin on the intended net, link chain closed
+  * a 10-die board of big BGA dies (snake grid, regulator per die, shift-register chip selects)
   * placement without overlaps, plane fan-out reaches every supply pad
   * KiCad opens the board; the schematic's netlist (exported by KiCad) equals the board's
   * the board firmware + host program generate the same text as the integer model
@@ -54,6 +55,48 @@ def check_board(n, out):
           f"{fo['vias']} plane vias, schematic = board on {par['pins_checked']} pins")
 
 
+def check_big(n, out):
+    """every die of a system on one board: BGAs on a snake grid, POL regulator per die, 595 chip selects"""
+    B = design.build_big(dict(name="big", dies=n, lanes=64, chip_w=10.0, core_v=0.75, clock_mhz=100))
+    B.name = f"big{n}"
+    pcb.place_big(B)
+    boxes = []
+    for i, p in enumerate(B.parts):
+        x, y, r = B.pos[i]
+        e = pcb.Placer.extent(p.footprint, r)
+        boxes.append((x + e[0], y + e[1], x + e[2], y + e[3], p.refdes))
+    for a in range(len(boxes)):
+        for b in range(a + 1, len(boxes)):
+            A, C = boxes[a], boxes[b]
+            assert A[2] <= C[0] or C[2] <= A[0] or A[3] <= C[1] or C[3] <= A[1], (A[4], C[4])
+    # link out of die k lines up with link in of die k+1 (same row: same y for every lane)
+    pads = {(B.parts[q["i"]].refdes, q["pad"].num): q for q in pcb._abs_pads(B)}
+    chips = [p for p in B.parts if p.value == "hardwire"]
+    for k in range(n - 1):
+        a, b = chips[k], chips[k + 1]
+        ya, yb = B.pos[B.parts.index(a)][1], B.pos[B.parts.index(b)][1]
+        if abs(ya - yb) > 1:
+            continue                                     # row turn
+        ta = {nm: num for num, nm in a.pins}
+        rb = {nm: num for num, nm in b.pins}
+        for s in ("tx_d0", "tx_d40", "tx_strobe"):
+            assert abs(pads[(a.refdes, ta[s])]["y"] - pads[(b.refdes, rb["rx" + s[2:]])]["y"]) < 1e-6
+    regs = [p for p in B.parts if p.value == "74HC595"]
+    assert len(regs) == -(-n // 8)
+    fo = pcb.fanout(B, {m: i + 1 for i, m in enumerate(B.nets())})
+    assert not fo["failed"], fo["failed"][:5]
+    pcb.write_project(os.path.join(out, B.name + ".kicad_pro"), B.name)
+    pcb.write_pcb(B, os.path.join(out, B.name + ".kicad_pcb"), outer_gnd=True)
+    sch.write_sch(B, os.path.join(out, B.name + ".kicad_sch"), B.name)
+    r = subprocess.run([flow.KICAD_PY, "-c", f"import pcbnew; b = pcbnew.LoadBoard({os.path.join(out, B.name + '.kicad_pcb')!r}); "
+                        "print(len(b.GetFootprints()), b.GetCopperLayerCount())"], capture_output=True, text=True)
+    assert r.stdout.split() == [str(len(B.parts)), "10"], r.stderr[-500:]
+    par = flow.netlist_parity(out, B.name, B)
+    assert par["mismatches"] == 0, par
+    print(f"{n} dies on one board: {len(B.parts)} parts, {B.size[0]:.0f} x {B.size[1]:.0f} mm, 10 layers, "
+          f"{fo['vias']} plane vias, links aligned, schematic = board on {par['pins_checked']} pins")
+
+
 def check_firmware(model, tok):
     from hardwire.board.host import SimBoard, generate
     from hardwire.llm.model import Tokenizer, load_model
@@ -84,6 +127,7 @@ def main(model, tok):
     with tempfile.TemporaryDirectory() as d:
         for n in (1, 2, 4):
             check_board(n, d)
+        check_big(10, d)
     check_firmware(model, tok)
 
 

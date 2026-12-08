@@ -9,6 +9,9 @@
 #
 # Pins (hardwire/board/design.py): GPIO2 SCK, GPIO3 MOSI, GPIO4 MISO, GPIO5 die reset (active low),
 # GPIO6+k chip select of die k, GPIO14+k done interrupt of die k, GPIO25 LED.
+# Big boards (board_config.CS == "595", up to 64 dies): the chip selects come from a chain of
+# 74HC595 shift registers (GPIO6 data, GPIO7 shift clock, GPIO8 latch) and only the last die's
+# done interrupt is wired (board_config.IRQ_PIN). `hardwire board` writes board_config.py.
 # The dies' SPI port samples SCK with their own clock: keep SCK at most 1/10 of the die clock.
 import sys
 
@@ -20,7 +23,7 @@ except ImportError:          # imported by the host-side tests with stand-in pin
     MICRO = False
 
 ID = 0x48570001
-CS_BASE, IRQ_BASE, MAX_DIES = 6, 14, 8
+CS_BASE, IRQ_BASE, MAX_DIES = 6, 14, 8      # direct chip selects; 595 boards take up to 64
 R_ID, R_CTRL, R_TOKEN, R_POS, R_STATUS, R_TOKOUT, R_BESTLO, R_BESTHI, R_CYCLES, R_INFO, R_FRAME = range(11)
 START, AUTOSTART, TXAUTO = 1, 2, 4
 
@@ -49,7 +52,7 @@ class Board:
         self.rst.value(1)
         # count the dies that answer with the right ID; configure the chain
         self.n = 0
-        for k in range(MAX_DIES):
+        for k in range(min(len(self.cs), getattr(Board, "MAX", MAX_DIES))):
             if self.rd(k, R_ID) != ID:
                 break
             self.n = k + 1
@@ -98,11 +101,51 @@ class Board:
         return "E unknown request"
 
 
+class ShiftSelect:
+    """chip selects through 74HC595 registers: die k on output k % 8 of register k // 8"""
+
+    def __init__(self, ser, srclk, rclk, n):
+        self.ser, self.srclk, self.rclk, self.n = ser, srclk, rclk, n
+        self.bits = [1] * n
+        self._push()
+
+    def _push(self):
+        m = -(-self.n // 8) * 8
+        for k in range(m - 1, -1, -1):          # the first bit shifted ends up on the last register's QH
+            self.ser.value(self.bits[k] if k < self.n else 1)
+            self.srclk.value(1)
+            self.srclk.value(0)
+        self.rclk.value(1)
+        self.rclk.value(0)
+
+    def pin(self, k):
+        sel = self
+
+        class _P:
+            def value(self, v=None):
+                if v is not None and k < sel.n and sel.bits[k] != v:
+                    sel.bits[k] = v
+                    sel._push()
+        return _P()
+
+
 def main():
     spi = machine.SPI(0, baudrate=2_000_000, polarity=0, phase=0, bits=8, firstbit=machine.SPI.MSB,
                       sck=machine.Pin(2), mosi=machine.Pin(3), miso=machine.Pin(4))
-    cs = [machine.Pin(CS_BASE + k, machine.Pin.OUT, value=1) for k in range(MAX_DIES)]
-    irq = [machine.Pin(IRQ_BASE + k, machine.Pin.IN, machine.Pin.PULL_DOWN) for k in range(MAX_DIES)]
+    try:
+        import board_config as cfg
+    except ImportError:
+        cfg = None
+    if cfg is not None and cfg.CS == "595":
+        Board.MAX = cfg.DIES
+        P = machine.Pin
+        sh = ShiftSelect(P(6, P.OUT), P(7, P.OUT, value=0), P(8, P.OUT, value=0), cfg.DIES)
+        cs = [sh.pin(k) for k in range(cfg.DIES)]
+        last = P(cfg.IRQ_PIN, P.IN, P.PULL_DOWN)
+        irq = [last] * cfg.DIES                    # only the last die's interrupt is wired
+    else:
+        cs = [machine.Pin(CS_BASE + k, machine.Pin.OUT, value=1) for k in range(MAX_DIES)]
+        irq = [machine.Pin(IRQ_BASE + k, machine.Pin.IN, machine.Pin.PULL_DOWN) for k in range(MAX_DIES)]
     rst = machine.Pin(5, machine.Pin.OUT, value=0)
     led = machine.Pin(25, machine.Pin.OUT, value=0)
     b = Board(spi, cs, irq, rst, led)

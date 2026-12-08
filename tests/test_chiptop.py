@@ -1,5 +1,5 @@
 """The die as the board sees it: chip_top (pad ring, SPI host port, chip-to-chip link, KV cache and
-score buffer on SRAM macros clocked on the falling edge, mask-ROM tables) driven by the same SPI
+score buffer on SRAM macros clocked on the falling edge, mask-ROM tables, slow or fast link) driven by the same SPI
 transactions as the board firmware. Tokens and logits must equal the integer model, and the CYCLES
 register must equal the cycle model, for one die and for a 3-die daisy chain.
 
@@ -49,6 +49,20 @@ def main(tok):
         assert all(S.program_cycles(im, g["pos"], g["sels"], g["tin"]) == r["cycles"][k]
                    for g, r in zip(gold, rows) for k, im in enumerate(ims))
         print(f"3 dies on the serial link: {len(rows)} tokens bit-exact, every die cycle-exact ({dt:.0f} s)")
+        # the same chain on the fast link: 32 lanes, forwarded clock, every die on its own clock phase
+        o4 = os.path.join(out, "fast")
+        dirs4 = []
+        for k, im in enumerate(ims):
+            dk = os.path.join(o4, f"die_{k:02d}")
+            os.makedirs(dk)
+            write_images(im, dk)
+            dirs4.append(dk)
+        rows, dt = C.simulate_board(o4, ims, dirs4, prompt[:2], 10, platform_dir=PLAT, lanes=32, fast=True,
+                                    phase_ns=3.7)
+        assert [(g["tok"], g["best"]) for g in gold] == [(r["tok"], r["best"]) for r in rows]
+        assert all(S.program_cycles(im, g["pos"], g["sels"], g["tin"]) == r["cycles"][k]
+                   for g, r in zip(gold, rows) for k, im in enumerate(ims))
+        print(f"3 dies on the fast link (32 lanes, clocks 3.7 ns apart): bit-exact, cycle-exact ({dt:.0f} s)")
 
 
 if __name__ == "__main__":

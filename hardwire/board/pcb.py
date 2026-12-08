@@ -15,12 +15,8 @@ from typing import Dict, List, Tuple
 from . import parts as PT
 from .design import Board
 
-LAYERS = """  (layers
-    (0 "F.Cu" signal)
-    (1 "In1.Cu" power)
-    (2 "In2.Cu" power)
-    (31 "B.Cu" signal)
-    (32 "B.Adhes" user "B.Adhesive")
+STACK4 = [("F.Cu", "signal"), ("In1.Cu", "power"), ("In2.Cu", "power"), ("B.Cu", "signal")]
+USER_LAYERS = """    (32 "B.Adhes" user "B.Adhesive")
     (33 "F.Adhes" user "F.Adhesive")
     (34 "B.Paste" user)
     (35 "F.Paste" user)
@@ -35,8 +31,30 @@ LAYERS = """  (layers
     (46 "B.CrtYd" user "B.Courtyard")
     (47 "F.CrtYd" user "F.Courtyard")
     (48 "B.Fab" user)
-    (49 "F.Fab" user)
-  )"""
+    (49 "F.Fab" user)"""
+
+
+def layers_sexpr(stack):
+    ids = [0] + list(range(1, len(stack) - 1)) + [31]
+    cu = "\n".join(f'    ({i} "{n}" {t})' for i, (n, t) in zip(ids, stack))
+    return "  (layers\n" + cu + "\n" + USER_LAYERS + "\n  )"
+
+
+def stackup_sexpr(stack, thickness=1.6):
+    n = len(stack)
+    d = (thickness - 0.07 - 0.035 * 2 - 0.0175 * (n - 2)) / (n - 1)
+    rows = ['      (layer "F.SilkS" (type "Top Silk Screen"))', '      (layer "F.Paste" (type "Top Solder Paste"))',
+            '      (layer "F.Mask" (type "Top Solder Mask") (thickness 0.01))']
+    for i, (name, _) in enumerate(stack):
+        rows.append(f'      (layer "{name}" (type "copper") (thickness {0.035 if i in (0, n - 1) else 0.0175}))')
+        if i < n - 1:
+            kind = "core" if i % 2 else "prepreg"
+            rows.append(f'      (layer "dielectric {i + 1}" (type "{kind}") (thickness {d:.4f}) (material "FR4") '
+                        f'(epsilon_r 4.4) (loss_tangent 0.02))')
+    rows += ['      (layer "B.Mask" (type "Bottom Solder Mask") (thickness 0.01))',
+             '      (layer "B.Paste" (type "Bottom Solder Paste"))', '      (layer "B.SilkS" (type "Bottom Silk Screen"))',
+             '      (copper_finish "ENIG")']
+    return "    (stackup\n" + "\n".join(rows) + "\n    )"
 
 # 4-layer prototype rules (JLCPCB / PCBWay standard 4-layer capability: 0.1 mm track and gap, 0.2 mm drill)
 RULES = dict(clearance=0.127, track=0.15, via=0.5, drill=0.25, power_track=0.25, min_track=0.1,
@@ -223,24 +241,9 @@ def write_pcb(B: Board, path: str, routes: str = "", outer_gnd: bool = False):
     netcode = {n: i + 1 for i, n in enumerate(nets)}
     R = RULES
     out = [f'(kicad_pcb (version 20221018) (generator hardwire)',
-           f'  (general (thickness 1.6))', '  (paper "A4")', LAYERS,
+           f'  (general (thickness {getattr(B, "thickness", 1.6)}))', '  (paper "A4")', layers_sexpr(getattr(B, "stack", STACK4)),
            f'''  (setup
-    (stackup
-      (layer "F.SilkS" (type "Top Silk Screen"))
-      (layer "F.Paste" (type "Top Solder Paste"))
-      (layer "F.Mask" (type "Top Solder Mask") (thickness 0.01))
-      (layer "F.Cu" (type "copper") (thickness 0.035))
-      (layer "dielectric 1" (type "prepreg") (thickness 0.2104) (material "FR4") (epsilon_r 4.4) (loss_tangent 0.02))
-      (layer "In1.Cu" (type "copper") (thickness 0.0152))
-      (layer "dielectric 2" (type "core") (thickness 1.065) (material "FR4") (epsilon_r 4.6) (loss_tangent 0.02))
-      (layer "In2.Cu" (type "copper") (thickness 0.0152))
-      (layer "dielectric 3" (type "prepreg") (thickness 0.2104) (material "FR4") (epsilon_r 4.4) (loss_tangent 0.02))
-      (layer "B.Cu" (type "copper") (thickness 0.035))
-      (layer "B.Mask" (type "Bottom Solder Mask") (thickness 0.01))
-      (layer "B.Paste" (type "Bottom Solder Paste"))
-      (layer "B.SilkS" (type "Bottom Silk Screen"))
-      (copper_finish "ENIG")
-    )
+{stackup_sexpr(getattr(B, "stack", STACK4), getattr(B, "thickness", 1.6))}
     (pad_to_mask_clearance 0)
     (pcbplotparams (layerselection 0x00010fc_ffffffff) (plot_on_all_layers_selection 0x0000000_00000000)
       (disableapertmacros false) (usegerberextensions false) (usegerberattributes true) (usegerberadvancedattributes true)
@@ -258,9 +261,12 @@ def write_pcb(B: Board, path: str, routes: str = "", outer_gnd: bool = False):
     out.append(f'  (gr_text "{B.name}  -  hardwire board, {B.spec["dies"]} die(s)" (at {W / 2:.1f} {H - 1.6:.1f}) (layer "F.SilkS") '
                f'(tstamp {_u()}) (effects (font (size 1 1) (thickness 0.15))))')
     e = 0.5
-    out.append(zone("GND", netcode["GND"], "In1.Cu", (e, e, W - e, H - e)))
-    # In2.Cu: +3V3 everywhere; the 1.2 V core supply is routed as tracks (power class)
-    out.append(zone("+3V3", netcode["+3V3"], "In2.Cu", (e, e, W - e, H - e)))
+    zones = getattr(B, "zones", None) or [
+        ("GND", "In1.Cu", (e, e, W - e, H - e)),
+        # In2.Cu: +3V3 everywhere; the 1.2 V core supply is routed as tracks (power class)
+        ("+3V3", "In2.Cu", (e, e, W - e, H - e))]
+    for net, layer, box in zones:
+        out.append(zone(net, netcode[net], layer, box))
     if outer_gnd:
         out.append(zone("GND", netcode["GND"], "F.Cu", (e, e, W - e, H - e), solid=True))
         out.append(zone("GND", netcode["GND"], "B.Cu", (e, e, W - e, H - e), solid=True))
@@ -310,11 +316,13 @@ def _abs_pads(B: Board):
             px, py = rotate(p.x, p.y, rot, x, y)
             w, h = (p.h, p.w) if rot % 180 else (p.w, p.h)
             out.append(dict(i=i, pad=p, net=part.nets.get(p.num) if p.num else None, x=px, y=py, hw=w / 2, hh=h / 2,
-                            cx=x, cy=y, kind=p.kind))
+                            cx=x, cy=y, kind=p.kind, round=p.shape == "circle" and p.w == p.h))
     return out
 
 
 def _rect_dist(px, py, r):
+    if r.get("round"):
+        return max(math.hypot(px - r["x"], py - r["y"]) - r["hw"], 0.0)
     dx = max(abs(px - r["x"]) - r["hw"], 0.0)
     dy = max(abs(py - r["y"]) - r["hh"], 0.0)
     return math.hypot(dx, dy)
@@ -334,32 +342,73 @@ def fanout(B: Board, netcode: Dict[str, int]):
     vias, stubs, out = [], [], []
     tw = R["power_track"]
     cl = R["clearance"] + 0.02
+    planes = getattr(B, "planes", PLANES)
+    # spatial hash (3 mm cells) so big boards (tens of thousands of pads) stay fast
+    CELL = 3.0
+    grid_p, grid_v, grid_s = {}, {}, {}
+
+    def cells(x0, y0, x1, y1):
+        for gx in range(int(x0 // CELL), int(x1 // CELL) + 1):
+            for gy in range(int(y0 // CELL), int(y1 // CELL) + 1):
+                yield (gx, gy)
+
+    def add(grid, item, x0, y0, x1, y1):
+        for c in cells(x0, y0, x1, y1):
+            grid.setdefault(c, []).append(item)
+
+    def near(grid, x0, y0, x1, y1):
+        seen = set()
+        for c in cells(x0, y0, x1, y1):
+            for it in grid.get(c, ()):
+                if id(it) not in seen:
+                    seen.add(id(it))
+                    yield it
+    for q in pads:
+        add(grid_p, q, q["x"] - q["hw"], q["y"] - q["hh"], q["x"] + q["hw"], q["y"] + q["hh"])
+    eps = {}
+    for q in pads:
+        if q["hw"] > 1.0 and q["hh"] > 1.0 and q["net"]:
+            eps.setdefault((q["i"], q["net"]), q)
+    pitch_of = {i: getattr(part.footprint, "pitch", None) for i, part in enumerate(B.parts)}
+
+    def new_via(x, y, net):
+        v = (x, y, net)
+        vias.append(v)
+        add(grid_v, v, x - vr, y - vr, x + vr, y + vr)
+
+    def new_stub(x0, y0, x1, y1, net):
+        st = (x0, y0, x1, y1, net)
+        stubs.append(st)
+        add(grid_s, st, min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
 
     def ok_via(vx, vy, net):
         if vx < vr + R["edge_clearance"] or vy < vr + R["edge_clearance"] or vx > W - vr - R["edge_clearance"] \
                 or vy > H - vr - R["edge_clearance"]:
             return False
-        for q in pads:
+        m = 1.0
+        for q in near(grid_p, vx - m, vy - m, vx + m, vy + m):
             if q["net"] == net and q["kind"] == "smd":
                 continue
             lim = cl + vr if q["kind"] == "smd" else 0.35 + vr
             if _rect_dist(vx, vy, q) < lim:
                 return False
-        for (ux, uy, un) in vias:
+        for (ux, uy, un) in near(grid_v, vx - m, vy - m, vx + m, vy + m):
             if math.hypot(vx - ux, vy - uy) < FANOUT_VIA + max(cl, 0.25):
                 return False
-        for (x0, y0, x1, y1, sn) in stubs:
+        for (x0, y0, x1, y1, sn) in near(grid_s, vx - m, vy - m, vx + m, vy + m):
             if sn != net and _seg_rect_dist(x0, y0, x1, y1, dict(x=vx, y=vy, hw=0, hh=0)) < cl + vr + tw / 2:
                 return False
         return True
 
     def ok_stub(x0, y0, x1, y1, net, own):
-        for q in pads:
+        m = 1.0
+        bx0, by0, bx1, by1 = min(x0, x1) - m, min(y0, y1) - m, max(x0, x1) + m, max(y0, y1) + m
+        for q in near(grid_p, bx0, by0, bx1, by1):
             if q is own or (q["net"] == net):
                 continue
             if _seg_rect_dist(x0, y0, x1, y1, q) < cl + tw / 2:
                 return False
-        for (ux, uy, un) in vias:
+        for (ux, uy, un) in near(grid_v, bx0, by0, bx1, by1):
             if un != net and _seg_rect_dist(x0, y0, x1, y1, dict(x=ux, y=uy, hw=vr, hh=vr)) < cl + tw / 2:
                 return False
         return True
@@ -368,7 +417,7 @@ def fanout(B: Board, netcode: Dict[str, int]):
     failed = []
     for q in sorted(pads, key=lambda q: (q["hw"] < 1.0, q["net"] == "GND", -(q["hw"] * q["hh"]))):
         net = q["net"]
-        if net not in PLANES or q["kind"] != "smd":
+        if net not in planes or q["kind"] != "smd":
             continue
         code = netcode[net]
         if q["hw"] > 1.0 and q["hh"] > 1.0:                       # exposed pad: vias in the pad
@@ -377,20 +426,37 @@ def fanout(B: Board, netcode: Dict[str, int]):
                 for b in range(k):
                     vx = q["x"] - q["hw"] + (2 * q["hw"]) * (a + 0.5) / k
                     vy = q["y"] - q["hh"] + (2 * q["hh"]) * (b + 0.5) / k
-                    vias.append((vx, vy, net))
+                    new_via(vx, vy, net)
                     out.append(f'  (via (at {vx:.4f} {vy:.4f}) (size {FANOUT_VIA}) (drill {FANOUT_DRILL}) (layers "F.Cu" "B.Cu") '
                                f'(net {code}) (tstamp {_u()}))')
                     n_via += 1
             continue
+        # a ball of a BGA: the classic dogbone, a via in the middle of the four neighbouring balls
+        pt = pitch_of.get(q["i"])
+        if pt and q["pad"].shape == "circle":
+            done = False
+            for sx, sy in ((1, 1), (-1, 1), (1, -1), (-1, -1)):
+                vx, vy = round((q["x"] + sx * pt / 2) / 0.005) * 0.005, round((q["y"] + sy * pt / 2) / 0.005) * 0.005
+                if ok_via(vx, vy, net) and ok_stub(q["x"], q["y"], vx, vy, net, q):
+                    new_via(vx, vy, net)
+                    new_stub(q["x"], q["y"], vx, vy, net)
+                    out.append(f'  (segment (start {q["x"]:.4f} {q["y"]:.4f}) (end {vx:.4f} {vy:.4f}) (width {tw}) '
+                               f'(layer "F.Cu") (net {code}) (tstamp {_u()}))')
+                    out.append(f'  (via (at {vx:.4f} {vy:.4f}) (size {FANOUT_VIA}) (drill {FANOUT_DRILL}) (layers "F.Cu" "B.Cu") '
+                               f'(net {code}) (tstamp {_u()}))')
+                    n_via += 1
+                    done = True
+                    break
+            if done:
+                continue
         # a ground pin of a part with a grounded exposed pad: short stub straight in, keeping the
         # outside of the pin row free for the supply and signal pins next to it
-        ep = [r for r in pads if r["i"] == q["i"] and r["net"] == net and r["hw"] > 1.0 and r["hh"] > 1.0]
-        if ep:
-            e = ep[0]
+        e = eps.get((q["i"], net))
+        if e is not None:
             tx = min(max(q["x"], e["x"] - e["hw"] + 0.15), e["x"] + e["hw"] - 0.15)
             ty = min(max(q["y"], e["y"] - e["hh"] + 0.15), e["y"] + e["hh"] - 0.15)
             if (abs(tx - q["x"]) < 1e-6 or abs(ty - q["y"]) < 1e-6) and ok_stub(q["x"], q["y"], tx, ty, net, q):
-                stubs.append((q["x"], q["y"], tx, ty, net))
+                new_stub(q["x"], q["y"], tx, ty, net)
                 out.append(f'  (segment (start {q["x"]:.4f} {q["y"]:.4f}) (end {tx:.4f} {ty:.4f}) (width {tw}) '
                            f'(layer "F.Cu") (net {code}) (tstamp {_u()}))')
                 continue
@@ -402,7 +468,7 @@ def fanout(B: Board, netcode: Dict[str, int]):
             dirs = [(0, math.copysign(1, dy or 1))]
         dirs += [(-dirs[0][0], -dirs[0][1]), (dirs[0][1], dirs[0][0]), (-dirs[0][1], -dirs[0][0])]
         placed = False
-        for ex in (0.0, 0.25, 0.5, 0.8, 1.2, 1.7, 2.3, 3.0):
+        for ex in (0.0, 0.25, 0.5, 0.8, 1.2, 1.7, 2.3, 3.0, 4.0, 5.0):
             for ux, uy in dirs:
                 for lat in (0.0, 0.3, -0.3, 0.6, -0.6, 0.9, -0.9, 1.3, -1.3):
                     reach = (q["hw"] if ux else q["hh"]) + vr + cl + ex
@@ -410,8 +476,8 @@ def fanout(B: Board, netcode: Dict[str, int]):
                     vy = q["y"] + uy * reach + (lat if ux else 0)
                     vx, vy = round(vx / 0.025) * 0.025, round(vy / 0.025) * 0.025
                     if ok_via(vx, vy, net) and ok_stub(q["x"], q["y"], vx, vy, net, q):
-                        vias.append((vx, vy, net))
-                        stubs.append((q["x"], q["y"], vx, vy, net))
+                        new_via(vx, vy, net)
+                        new_stub(q["x"], q["y"], vx, vy, net)
                         out.append(f'  (segment (start {q["x"]:.4f} {q["y"]:.4f}) (end {vx:.4f} {vy:.4f}) (width {tw}) '
                                    f'(layer "F.Cu") (net {code}) (tstamp {_u()}))')
                         out.append(f'  (via (at {vx:.4f} {vy:.4f}) (size {FANOUT_VIA}) (drill {FANOUT_DRILL}) (layers "F.Cu" "B.Cu") '
@@ -426,14 +492,17 @@ def fanout(B: Board, netcode: Dict[str, int]):
         if not placed:
             # fall back to a straight stub onto a nearby copper shape of the same net that already
             # reaches the plane (a fanned-out pad, a via, or a QFN's exposed pad)
-            tg = [(math.hypot(r["x"] - q["x"], r["y"] - q["y"]), r["x"], r["y"]) for r in pads
+            m = 4.0
+            tg = [(math.hypot(r["x"] - q["x"], r["y"] - q["y"]), r["x"], r["y"])
+                  for r in near(grid_p, q["x"] - m, q["y"] - m, q["x"] + m, q["y"] + m)
                   if r is not q and r["net"] == net and r["kind"] == "smd"]
-            tg += [(math.hypot(ux - q["x"], uy - q["y"]), ux, uy) for ux, uy, un in vias if un == net]
+            tg += [(math.hypot(ux - q["x"], uy - q["y"]), ux, uy)
+                   for ux, uy, un in near(grid_v, q["x"] - m, q["y"] - m, q["x"] + m, q["y"] + m) if un == net]
             for d, tx, ty in sorted(tg):
                 if d > 4.0:
                     break
                 if ok_stub(q["x"], q["y"], tx, ty, net, q):
-                    stubs.append((q["x"], q["y"], tx, ty, net))
+                    new_stub(q["x"], q["y"], tx, ty, net)
                     out.append(f'  (segment (start {q["x"]:.4f} {q["y"]:.4f}) (end {tx:.4f} {ty:.4f}) (width {tw}) '
                                f'(layer "F.Cu") (net {code}) (tstamp {_u()}))')
                     placed = True
@@ -444,3 +513,95 @@ def fanout(B: Board, netcode: Dict[str, int]):
     B.fanout_sexpr = "\n".join(out)
     B.fanout_failed = failed
     return dict(vias=n_via, failed=failed)
+
+
+# ------------------------------------------------------------------ one board for a big system
+def place_big(B: Board) -> Tuple[float, float]:
+    """snake grid: 8 dies per row, odd rows turned 180 degrees so every link out faces the next
+    die's link in; the core regulator sits on the far side of each die from the next row; the
+    host bridge and 12 V entry fill a column on the left; link channels between dies and at the
+    row turns are kept free of parts."""
+    n = B.spec["dies"]
+    per = min(8, n)
+    rows = -(-n // per)
+    chip_fp = next(p.footprint for p in B.parts if p.value == B.spec.get("chip_name", "hardwire"))
+    cs = chip_fp.body[0]
+    gap_x, host_w, turn = 14.0, 72.0, 22.0
+    pitch_x = cs + gap_x
+    pitch_y = cs + 13.5 + 20.0
+    W = host_w + turn + per * pitch_x - gap_x + turn
+    H = 12.0 + rows * pitch_y
+    P = Placer(W, H)
+    pos = {}
+
+    def fix(i, x, y, r=0):
+        P.put(B.parts[i].footprint, x, y, r, force=True)
+        pos[i] = (x, y, r)
+    for i, (x, y) in zip(B.groups["holes"], [(4, 4), (W - 4, 4), (4, H - 4), (W - 4, H - 4)]):
+        fix(i, x, y)
+    centres = []
+    for k in range(n):
+        r, c = divmod(k, per)
+        col = c if r % 2 == 0 else per - 1 - c
+        x = host_w + turn + cs / 2 + col * pitch_x
+        y = 8.0 + r * pitch_y + (13.5 + 8.0 if r % 2 == 0 else 0) + cs / 2
+        rot = 0 if r % 2 == 0 else 180
+        g = B.groups[f"die{k}"]
+        u = next(i for i in g if B.parts[i].value == B.spec.get("chip_name", "hardwire"))
+        pol = next(i for i in g if B.parts[i].value.startswith("POL"))
+        fix(u, x, y, rot)
+        py = y - cs / 2 - 10.5 if r % 2 == 0 else y + cs / 2 + 10.5
+        fix(pol, x, py, rot)
+        centres.append((x, y, r))
+    # keep the link channels free: between neighbours in a row, and the turn at each row end
+    for k in range(n - 1):
+        (x0, y0, r0), (x1, y1, r1) = centres[k], centres[k + 1]
+        if r0 == r1:
+            P.boxes.append((min(x0, x1) + cs / 2 + 0.3, y0 - cs / 2, max(x0, x1) - cs / 2 - 0.3, y0 + cs / 2))
+        else:
+            right = x0 > W / 2
+            xa = x0 + cs / 2 + 0.3 if right else x0 - cs / 2 - turn + 1.0
+            P.boxes.append((xa, y0 - cs / 2, xa + turn - 1.3, y1 + cs / 2))
+    # host column: EPS inputs at the left edge, then 3.3 V, USB, RP2040, flash, shift registers
+    pw = B.groups["power"]
+    eps = [i for i in pw if B.parts[i].value == "EPS12V"]
+    for j, i in enumerate(eps):
+        fix(i, 8.0, 30.0 + j * 18.0, 90)
+    r78 = next(i for i in pw if B.parts[i].value.startswith("R-78"))
+    fix(r78, 28.0, 30.0, 0)
+    mg = B.groups["mcu"]
+    first = lambda v: next(i for i in mg if B.parts[i].value == v)
+    fix(first("USB-C"), 30.0, H - 3.75, 0)
+    fix(first("RP2040"), 40.0, H - 40.0, 0)
+    fix(first("W25Q16JV"), 22.0, H - 40.0, 0)
+    fix(first("SWD"), 58.0, H - 8.0, 90)
+    for j, i in enumerate(i for i in mg if B.parts[i].value == "74HC595"):
+        fix(i, 30.0 + (j % 4) * 10.0, 70.0 + (j // 4) * 16.0, 0)
+    rest = [i for i in range(len(B.parts)) if i not in pos]
+    rest.sort(key=lambda i: (0 if B.parts[i].ref == "C" else 1, i))
+    for i in rest:
+        a = B.anchors.get(i)
+        if a and a[0] in pos:
+            ai, an = a
+            ax, ay, ar = pos[ai]
+            px, py = pad_xy(B.parts[ai].footprint, an, ax, ay, ar)
+            dx, dy = px - ax, py - ay
+            d = math.hypot(dx, dy) or 1.0
+            ex = max(Placer.extent(B.parts[ai].footprint, ar)[2:]) + 1.5
+            tx, ty = ax + dx / d * ex, ay + dy / d * ex
+        else:
+            tx, ty = 40.0, H / 2
+        pos[i] = P.near(B.parts[i].footprint, tx, ty, rmax=40.0)
+    B.pos, B.size = pos, (W, H)
+    # supply planes: ground everywhere, 12 V and 3.3 V everywhere, one core island per die (die +
+    # its regulator), on their own layers
+    e = 0.5
+    B.zones = [("GND", "In1.Cu", (e, e, W - e, H - e)), ("GND", "In3.Cu", (e, e, W - e, H - e)),
+               ("GND", "In6.Cu", (e, e, W - e, H - e)), ("+12V", "In5.Cu", (e, e, W - e, H - e)),
+               ("+3V3", "In8.Cu", (e, e, W - e, H - e))]
+    for k, (x, y, r) in enumerate(centres):
+        y0 = y - cs / 2 - 18.5 if r % 2 == 0 else y - cs / 2 - 1.0
+        y1 = y + cs / 2 + 1.0 if r % 2 == 0 else y + cs / 2 + 18.5
+        B.zones.append((f"VCORE{k}", "In4.Cu", (round(x - cs / 2 - 1.0, 2), round(y0, 2),
+                                                 round(x + cs / 2 + 1.0, 2), round(y1, 2))))
+    return W, H

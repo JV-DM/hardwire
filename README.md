@@ -94,6 +94,7 @@ platform for the I/O cells and SRAMs, KiCad 7 and Freerouting; see [layout](docs
 hardwire layout stories260K.bin tok512.bin -o die --platform $ORFS/flow/platforms/ihp-sg13g2
 hardwire board die -o board --dies 1                 # KiCad project, Gerbers, BOM, DRC report
 hardwire run-board tok512.bin --port /dev/ttyACM0 --prompt "Once upon a time"
+hardwire board --plan kimi-k2 --node n3 -o kimi_board   # all 32 Kimi K2 dies on one board
 ```
 
 <p align="center">
@@ -137,12 +138,16 @@ box you can plug into a computer:
       ring, full-chip DRC and LVS on IHP's decks ([layout.md](docs/layout.md)).
 - [x] **KV cache as real SRAM macros.** IHP SRAM macros clocked on the falling edge; small
       memories stay flip-flops.
-- [x] **Chip-to-chip links (on a board).** A 4-lane source-synchronous link between dies.
-      Serial links for long reach (SerDes, UCIe) between boards or packages are still open.
+- [x] **Chip-to-chip links (on a board).** A slow 4-lane link for small dies, and a fast
+      64-lane link with a forwarded clock for big ones. The fast link is about 2.4 µs per hop
+      for Kimi K2 at 1.5 GHz. Long-reach serial links (SerDes, UCIe) between boards are still
+      open.
 - [x] **Host interface.** An SPI port on every die, a USB host bridge on the board, and a PC
       program (`hardwire run-board`).
 - [x] **The board.** `hardwire board`: QFN packages, regulators, oscillators, RP2040 host
       bridge, link headers; routed, DRC-clean, with fab files ([board.md](docs/board.md)).
+      `--plan` puts a whole multi-chip system on one board: BGA dies on a snake grid, a
+      point-of-load regulator per die, 12 V input, 10 layers.
 - [ ] **Timing closure and engine area.** The engine is generated for clarity, not speed or
       area. On a full engine die at 25 MHz (130 nm), about 5,100 endpoints still miss setup
       after the clock tree. Its 4.96 mm² of logic also dwarfs a small model's ROM. Pipelining,

@@ -82,7 +82,7 @@ def sot23_5() -> Footprint:
 
 def chip2(size: str) -> Footprint:
     d = {"0402": (0.48, 0.56, 0.62, (1.0, 0.5)), "0603": (0.775, 0.9, 0.95, (1.6, 0.8)),
-         "0805": (0.95, 1.0, 1.45, (2.0, 1.25))}[size]
+         "0805": (0.95, 1.0, 1.45, (2.0, 1.25)), "1206": (1.45, 1.15, 1.8, (3.2, 1.6))}[size]
     off, w, h, body = d
     return Footprint(f"{size}", [Pad("1", -off, 0, w, h), Pad("2", off, 0, w, h)], body, pin1_mark=False)
 
@@ -254,3 +254,125 @@ def package_for(pads, die_mm: float) -> int:
         if n // 4 >= per and ep >= die_mm + 0.3:
             return n
     raise ValueError(f"no QFN package for a {die_mm:.1f} mm die with {per} pads per side (needs a BGA)")
+
+
+# ------------------------------------------------------------------ big dies (BGA) and their power
+JEDEC_ROWS = [c for c in "ABCDEFGHJKLMNPRTUVWY"]
+
+
+def ball_row(i: int) -> str:
+    """JEDEC row names: A..Y without I O Q S X Z, then AA, AB, ..."""
+    n = len(JEDEC_ROWS)
+    return JEDEC_ROWS[i] if i < n else JEDEC_ROWS[i // n - 1] + JEDEC_ROWS[i % n]
+
+
+def bga(n: int, pitch: float, balls: dict, ball_d: float = 0.5, name: str = None) -> Footprint:
+    """n x n grid; balls maps (row, col) -> True for populated positions; pad names A1, B3, ..."""
+    off = (n - 1) * pitch / 2
+    pads = [Pad(f"{ball_row(r)}{c + 1}", -off + c * pitch, -off + r * pitch, ball_d, ball_d, shape="circle")
+            for (r, c) in sorted(balls)]
+    fp = Footprint(name or f"BGA-{len(pads)}_{n}x{n}_P{pitch:g}mm", pads, (n * pitch + 0.0, n * pitch + 0.0))
+    fp.pitch = pitch
+    return fp
+
+
+def big_chip(lanes: int = 64, n: int = 35, pitch: float = 1.0, core_block: int = 17, name: str = "hardwire") -> Part:
+    """a large hardwire die in a flip-chip BGA (35 x 35 mm, 1 mm pitch by default). Ball map:
+      west, outer two columns : link in  (rx: d0.., strobe, valid, ..d[L-1])
+      east, outer two columns : link out (tx), same rows, so a chip's link out lines up with the
+                                next chip's link in (straight across, or mirrored on reversed rows)
+      north, outer two rows   : host port, clock, reset, I/O supply
+      third ring              : ground (shield around the core)
+      centre block            : core supply / ground checkerboard (one ball per 2 x 2 dogbone via)
+    """
+    sig = [f"d{i}" for i in range(lanes // 2)] + ["strobe", "valid"] + [f"d{i}" for i in range(lanes // 2, lanes)]
+    rows = list(range(1, n - 1))                     # rows 2..n-1 (corners stay ground)
+    if len(sig) > 2 * len(rows):
+        raise ValueError(f"{lanes} lanes do not fit two columns of a {n} x {n} BGA")
+    balls, names = {}, {}
+
+    def put(r, c, nm):
+        balls[(r, c)] = True
+        names[(r, c)] = nm
+    for i, s in enumerate(sig):
+        col = 0 if i < len(rows) else 1
+        r = rows[i % len(rows)]
+        put(r, col, "rx_" + s)
+        put(r, n - 1 - col, "tx_" + s)
+    host = ["clk", "IOVSS", "rst_n", "IOVDD", "sck", "IOVSS", "cs_n", "IOVDD", "mosi", "IOVSS", "miso", "IOVDD", "irq",
+            "IOVSS"]
+    c0 = (n - len(host)) // 2
+    for k in range(2, n - 2):                        # north rows 1-2, south rows n-1..n
+        nm = host[k - c0] if 0 <= k - c0 < len(host) else ("IOVDD" if k % 4 == 0 else "IOVSS")
+        put(0, k, nm)
+        put(1, k, "IOVDD" if k % 2 else "IOVSS")
+        put(n - 1, k, "IOVDD" if k % 4 == 0 else "VSS")
+        put(n - 2, k, "VSS")
+    for r in (0, 1, n - 2, n - 1):                   # corners
+        for c in (0, 1, n - 2, n - 1):
+            if (r, c) not in names:
+                put(r, c, "VSS")
+    for k in range(2, n - 2):                        # ground ring
+        for (r, c) in ((2, k), (n - 3, k), (k, 2), (k, n - 3)):
+            put(r, c, "VSS")
+    b0 = (n - core_block) // 2
+    for r in range(b0, b0 + core_block):
+        for c in range(b0, b0 + core_block):
+            put(r, c, "VDD" if (r + c) % 2 == 0 else "VSS")
+    fp = bga(n, pitch, balls, name=f"FCBGA-{len(balls)}_{n}x{n}mm_P{pitch:g}mm")
+    pins = []
+    for (r, c), nm in sorted(names.items()):
+        pins.append((f"{ball_row(r)}{c + 1}", nm))
+    return Part("U", name, fp, pins, "", f"hardwire LLM die in a {n} x {n} mm flip-chip BGA")
+
+
+def pol_module(amps: int = 20) -> Part:
+    """12 V -> core voltage point-of-load module (OKL-T/20-W12 class: 20 A, trim-set output, remote
+    sense). Land pattern is a generic SMT module outline: use the exact one of the module you buy."""
+    pads = [Pad("1", -15.0, -4.5, 2.5, 2.5, shape="rect"), Pad("2", -15.0, 0.0, 2.5, 3.5, shape="rect"),
+            Pad("3", -15.0, 4.5, 2.5, 2.5, shape="rect"),
+            Pad("4", 15.0, -4.5, 2.5, 3.5, shape="rect"), Pad("5", 15.0, 0.0, 2.5, 2.5, shape="rect"),
+            Pad("6", 15.0, 4.5, 2.5, 2.5, shape="rect"), Pad("7", 11.0, 4.5, 2.5, 2.5, shape="rect")]
+    return Part("U", f"POL-{amps}A", Footprint("POL_SMT_33x13.5mm", pads, (33.0, 13.5)),
+                [("1", "ON_OFF"), ("2", "VIN"), ("3", "GND"), ("4", "VOUT"), ("5", "GND"), ("6", "TRIM"),
+                 ("7", "SENSE")], f"OKL-T/{amps}-W12N-C", f"{amps} A point-of-load module, 12 V in, core supply")
+
+
+def sip3() -> Footprint:
+    return Footprint("SIP-3_P2.54mm", [Pad(str(i + 1), (i - 1) * 2.54, 0, 1.7, 1.7, shape="rect" if i == 0 else "circle",
+                                           kind="thru_hole", drill=(1.0, 1.0)) for i in range(3)], (11.5, 4.0))
+
+
+def r78(v: str = "3.3") -> Part:
+    return Part("U", f"R-78E{v}-1.0", sip3(), [("1", "VIN"), ("2", "GND"), ("3", "VOUT")], f"R-78E{v}-1.0",
+                f"{v} V 1 A switching regulator module (SIP-3), from 12 V")
+
+
+def eps12v() -> Part:
+    """EPS12V 2 x 4 power input (Molex Mini-Fit Jr 5566-08A): pins 1-4 ground, 5-8 +12 V"""
+    pads = []
+    for i in range(4):
+        pads.append(Pad(str(i + 1), (i - 1.5) * 4.2, 2.1, 2.7, 2.7, shape="rect" if i == 0 else "circle",
+                        kind="thru_hole", drill=(1.4, 1.4)))
+        pads.append(Pad(str(i + 5), (i - 1.5) * 4.2, -2.1, 2.7, 2.7, shape="circle", kind="thru_hole", drill=(1.4, 1.4)))
+    pads.sort(key=lambda p: int(p.num))
+    return Part("J", "EPS12V", Footprint("Molex_MiniFit-Jr_2x04_P4.2mm", pads, (17.8, 9.6)),
+                [(str(i), "GND" if i <= 4 else "+12V") for i in range(1, 9)], "5566-08A", "12 V input (EPS 8-pin)")
+
+
+def soic16() -> Footprint:
+    pads = []
+    for i in range(8):
+        y = -4.445 + 1.27 * i
+        pads.append(Pad(str(1 + i), -2.7, y, 1.55, 0.6))
+        pads.append(Pad(str(16 - i), 2.7, y, 1.55, 0.6))
+    pads.sort(key=lambda p: int(p.num))
+    return Footprint("SOIC-16_3.9x9.9mm_P1.27mm", pads, (3.9, 9.9))
+
+
+def hc595() -> Part:
+    return Part("U", "74HC595", soic16(), [("1", "QB"), ("2", "QC"), ("3", "QD"), ("4", "QE"), ("5", "QF"),
+                                           ("6", "QG"), ("7", "QH"), ("8", "GND"), ("9", "QH_S"), ("10", "SRCLR_N"),
+                                           ("11", "SRCLK"), ("12", "RCLK"), ("13", "OE_N"), ("14", "SER"),
+                                           ("15", "QA"), ("16", "VCC")], "SN74HC595DR",
+                "8-bit shift register: chip selects for 8 dies")

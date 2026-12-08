@@ -41,6 +41,49 @@ RP2040 (USB device) ── SPI + chip select + done IRQ per die ──┐
   another board, so pipelines longer than eight dies are boards in a row.
 - **Extras.** SWD header, reset and boot buttons, status LED, four M3 holes.
 
+## One board for a whole system (`--plan`)
+
+```bash
+hardwire board --plan kimi-k2 --node n3 --wbits 2 -o kimi_board
+```
+
+This puts every die of a multi-chip plan on a single board. For Kimi K2 (n3, ternary) that is
+32 dies on one 494 × 286 mm, 10-layer board.
+
+- **Dies.** Each die sits in a 35 × 35 mm flip-chip BGA. The ball map puts link in on the west
+  edge, link out on the east edge (same rows), the host port on the north edge, then a ground
+  ring, with the core supply and ground in a checkerboard in the centre.
+- **Snake grid.** The dies sit 8 to a row. Odd rows are turned 180°, so every link runs
+  straight across a 14 mm channel to the next die, or around the row end at a turn.
+  - `tests/test_board.py` checks that every lane of link out lands on the same row as the
+    matching lane of the next die's link in.
+- **Power per die.** Each die has its own 12 V → 0.75 V point-of-load module (20 A class) on its
+  far side, with a trim resistor, bulk capacitors and its own core-supply island in the plane
+  stack.
+- **Power in.** 12 V comes in on EPS 8-pin connectors, one per 24 A of load. A SIP module makes
+  3.3 V.
+- **Host side.** The RP2040 picks dies through a chain of 74HC595 shift registers, one per 8
+  dies, and reads only the last die's done interrupt.
+  - `hardwire board` writes `firmware/board_config.py` next to `main.py`, so the same firmware
+    drives both kinds of board.
+- **Stack-up.** 10 layers:
+  - signals on F.Cu, In2, In7 and B.Cu;
+  - ground on In1, In3 and In6;
+  - the per-die core islands on In4;
+  - +12 V on In5 and +3.3 V on In8.
+
+**The link.** The dies use the fast link (`chiptop` with `fast=True`): 64 lanes, one beat per
+clock, a forwarded clock and an asynchronous FIFO.
+- **Speed.** At 1.5 GHz a 28.7 KB Kimi hop takes about 2.4 µs. The plan's estimate becomes
+  about 2,290 tokens/s on this board, against 2,318 with the plan's idealised 112 Gb/s links.
+- **Simulated.** `tests/test_chiptop.py` runs 3 dies on this link, each on its own clock phase,
+  bit-exact.
+
+**Before ordering.** The die package and the point-of-load module footprint are generic
+outlines. The real substrate ball map comes from your packaging house, and the module footprint
+from the module you buy. Each die also needs a PLL to make its core clock from the 100 MHz
+oscillator.
+
 ## How it is laid out and routed
 
 1. **Placement.**
