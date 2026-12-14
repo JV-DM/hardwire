@@ -82,18 +82,50 @@ not the flow itself.
 
 | item | result |
 |---|---|
-| board | 494 × 286 mm, 10 layers (signals on F.Cu, In2, In7, B.Cu) |
+| board | 526 × 286 mm, 10 layers (signals on F.Cu, In2, In7, B.Cu; In4 2 oz for the core islands) |
 | parts / nets | 792 parts, 2,220 nets; 32 dies in 35 × 35 mm, 673-ball BGAs |
 | chip-to-chip links | 2,046 nets laid down directly: 1,848 straight between neighbours, 198 round the row ends |
+| lane skew within a hop | 16.1 ps on straight hops, 9.3 ps round a turn (a bit lasts 667 ps at 1.5 GHz) |
+| core supply | 48 vias from each regulator's pour to its In4 island; worst IR drop 4.86 mV (0.65% of 0.75 V) at 13.5 A, at most 0.59 A per via |
 | plane fan-out | 19,186 vias, no pad left out |
-| other nets | 139 nets (host bus, chip selects, trim, clocks) grid-routed in 13 s, none failed |
+| other nets | 139 nets (host bus, chip selects, trim, clocks) grid-routed in 147 s, a few after one round of rip-up |
 | KiCad DRC | 0 violations, 0 unconnected pads |
 | schematic vs board | 0 mismatches over 23,226 pins |
-| copper | 25,158 track segments, 21,668 vias |
-| whole flow | 32 min on 2 cores, most of it KiCad's zone fill, DRC and renders |
+| copper | 27,865 track segments, 26,323 vias |
+| whole flow | 63 min on 2 cores, most of it KiCad's zone fill, DRC and renders |
+| firmware | `board_config.py` with `PLL_MULT = 15`: each die is moved from its 100 MHz reference to 1.5 GHz at boot |
 | speed estimate | about 2,290 tokens/s (64-lane link at 1.5 GHz, 2.42 µs per hop) |
+
+The link layers at a row end: each lane runs out on In2, along on In7 and back on In2, turning
+further out the shorter its vertical run, so every lane of the hop has the same delay.
+
+![Link lanes at a row-end turn, In2 and In7](../docs/img/board-link-turn.png)
 
 Freerouting was tried first. On this board it ran for hours without finishing a pass, and on an
 8-die cut it left most nets unrouted. Hence the direct link routing and the grid router.
-The die package, the regulator land pattern and the per-die PLL still need to come from the
-packaging house and the parts actually bought (see `docs/board.md`).
+The die package, the regulator land pattern and the PLL macro still need to come from the
+packaging house, the parts actually bought and the foundry (see `docs/board.md`).
+
+## Chip additions, simulated through the pads
+
+`tests/test_chiptop.py`, every case bit-exact against the integer model and cycle-exact:
+
+| case | result |
+|---|---|
+| 1 die, weight ROMs with ECC and 40 inverted ROM bits | bit-exact; the `ECC` register counted 650 corrected reads. The same 40 defects without ECC break the output. |
+| 3 dies, fast link, each on its own PLL (×4), clocks 3.7 ns apart | booted on the reference, switched over glitch-free by the host, bit-exact and cycle-exact |
+
+`tests/test_rom.py`: an ECC bank with single-bit defects in a third of its words reads them all
+back corrected, and flags the three words given two defects.
+
+## Several users at 1M tokens (planner)
+
+`hardwire plan kimi-k2 --node n3 --wbits 2 --context 1048576`, KV cache on the dies or in HBM:
+
+| setup | chips | HBM stacks | tokens/s per user | tokens/s in all | power, all busy |
+|---|---|---|---|---|---|
+| cache on-chip, 1 user | 62 | 0 | 508 | 508 | 3.3 kW |
+| cache on-chip, 4 users | 151 | 0 | 409 | 1,637 | 5.6 kW |
+| cache in HBM, 32 users | 35 | 204 | 204 | 4,186 | 4.7 kW |
+
+Good dies at 3 nm (0.10 defects/cm²): 47% plain, 55% with ECC on the weight ROM.

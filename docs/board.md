@@ -69,6 +69,8 @@ This puts every die of a multi-chip plan on a single board. For Kimi K2 (n3, ter
     lanes in a turn arrive within 9.3 ps of each other. On the straight hops the two ball
     columns differ by 16 ps. Delays use 5.9 ps/mm on the outer layers and 6.85 ps/mm inside.
     `tests/test_board.py` requires under 20 ps.
+
+    ![Link lanes at a row-end turn](img/board-link-turn.png)
 - **Power per die.** Each die has its own 12 V → 0.75 V point-of-load module (20 A class) on its
   far side, with a trim resistor, bulk capacitors and its own core-supply island in the plane
   stack.
