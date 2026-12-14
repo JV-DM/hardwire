@@ -14,7 +14,9 @@ complete, rule-clean chip layout. This page explains the open items on
 | Pad ring and bond-out | I/O cells, power pads, bond pads, a pinout for the package | done: 32 IHP I/O cells; the board compiler maps them to a QFN |
 | Full-chip DRC (with metal fill) and LVS | the foundry's acceptance check on the final GDS | done on the flow test die (0 DRC errors, LVS match inside the I/O ring) |
 | Static timing at the slow corner | prove the clock target on the routed chip | open: the full engine misses setup at 25 MHz; needs pipelining |
-| Package and board | get the die onto something a computer can talk to | done in software: `hardwire board` ([board.md](board.md)); not yet built |
+| Clock generation | big dies run at 1–1.5 GHz from a 100 MHz board clock | done in RTL: PLL hook, glitch-free switch, host bring-up, simulated on 3 dies; the PLL itself is foundry IP |
+| ROM yield | large ROMs need to survive defects | done: optional SECDED ECC on the weight ROMs, verified with injected defects; spare rows still open |
+| Package and board | get the die onto something a computer can talk to | done in software: `hardwire board` ([board.md](board.md)), up to a 32-chip Kimi K2 board; not yet built |
 
 ## Ways to get chips made
 

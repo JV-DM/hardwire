@@ -26,12 +26,13 @@ hardwire plan MODEL [--node n5] [--wbits 4] [--context 4096] [--users 1] [-o pla
 | `--kv-bits` | bits per KV-cache value | 12 |
 | `--context` | tokens each user can keep in context | model's, at most 4096 |
 | `--users` | users served at the same time (each needs its own KV cache) | 1 |
+| `--kv-mem` | where the KV cache lives: `sram` on the dies, or `hbm` in HBM stacks beside them (see below) | `sram` |
 | `--max-die` | largest die, mm² (the reticle limit is about 858) | 800 |
 | `--link` | `package` (dies in one package), `board` (chips on a board) or `cards` (cards in a server) | `board` |
 | `--objective` | per-die engine size: `balanced` (smallest that reaches 80% of the fastest), `fastest`, `smallest` | `balanced` |
 | `--logic-fraction` | share of each die kept for compute when packing weights | 0.25 |
 | `--wafer` | wafer-scale: put every region on one 300 mm wafer (see below) | off |
-| `--defect-density` | defects per cm² for the wafer yield estimate | node's |
+| `--defect-density` | defects per cm² for the yield estimates | node's |
 | `-o DIR` | write `plan.md`, `plan.json` (and `wafer.svg` with `--wafer`) | |
 | `--window W` | what-if: sliding-window attention of W positions (only valid for a model trained with it; models that have windows bring their own) | off |
 | `--global-every K` | with `--window`: every K-th layer keeps full attention (Gemma 3: 6, gpt-oss: 2) | 0 (all windowed) |
@@ -68,6 +69,42 @@ what-if for a model of the same size trained with them (ternary, 3 nm, one user)
 ```bash
 hardwire plan kimi-k2 --node n3 --wbits 2 --context 1048576 --window 4096 --global-every 6
 ```
+
+## Many long-context users: KV cache in HBM
+
+With the cache on the dies, every user adds a full copy of it. At 1M tokens that is about 53 GB of
+SRAM per user for Kimi K2, roughly 23 more chips each.
+
+`--kv-mem hbm` keeps the cache in HBM3E stacks next to the dies that hold attention layers
+(36 GB and about 1.2 TB/s per stack). The dies then hold only weights, so there are fewer of
+them. Each die gets enough stacks to hold its share of every user's cache and to read one user's
+share in about the time its own compute takes. It takes at most 6 stacks: the PHY area sits at
+the die's edge.
+
+Kimi K2, ternary, 1M-token context, 3 nm:
+
+| | on-chip cache, 1 user | on-chip cache, 4 users | HBM cache, 32 users |
+|---|---|---|---|
+| dies | 62 | 151 | 35 (+204 HBM stacks) |
+| tokens/s per user | 508 | 409 | 204 |
+| tokens/s in all | 508 | 1,637 | 4,186 |
+| power, all busy | 3.3 kW | 5.6 kW | 4.7 kW |
+
+- **Per user**, the on-chip cache is faster: SRAM beside the engine beats any HBM stack.
+- **Across many users**, HBM wins: 32 users fit in the same 35 dies and their stacks.
+- **Cost:** the stacks come to about $95k per system at $13/GB, plus a 2.5D package per die
+  (about $900 each).
+- **Estimates:** the PHY area per stack (12 mm²), read energy (4 pJ/bit), package cost and HBM
+  price are all estimates.
+
+## Good dies and ROM ECC
+
+Each plan reports the share of good dies (Poisson yield at the node's defect density), with and
+without ECC on the weight ROM (`hardwire.rom`, `ecc=True`).
+- ECC adds 12.5% to the ROM area.
+- The estimate assumes it corrects 60% of the defects that land in a ROM array: the single-cell
+  and single-bitline ones. Wordline and decoder defects still kill a die until spare rows exist.
+- Kimi K2 at 1M tokens: 47% → 55% at 3 nm, 60% → 69% at 7 nm.
 
 ## Wafer-scale: the whole model on one wafer
 

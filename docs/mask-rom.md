@@ -69,6 +69,18 @@ The array is wired for the full-chip flow (`hardwire layout`, [layout.md](layout
 
 DRC (IHP deck) is clean and LVS matches with the pins in place.
 
+## ECC
+
+`bank.build(..., ecc=True)` (and `rom.emit(..., ecc=True)` for the engine's ROMs) stores a SECDED
+Hamming code with every word: 8 check bits per 64 data bits, so the arrays grow by 12.5%.
+- The wrapper corrects one wrong bit per code word on its way to the output register.
+- It flags each read with `ce` (corrected) or `ue` (two wrong bits in one code word). On the die
+  these feed the `ECC` register.
+- A defect that hits one cell or one bitline costs one bit per code word, so it is corrected. A
+  broken wordline or decoder still kills the bank: spare rows would be the next step.
+- `tests/test_rom.py` inverts single bits in a third of the words and two bits in three words:
+  the singles read back corrected and the doubles are flagged.
+
 ## Limits
 
 The decoders and wordline drivers are synthesized standard cells placed next to each macro by

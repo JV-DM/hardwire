@@ -26,7 +26,16 @@ Every step writes its own files, so a long run can be resumed with `--from STEP`
 `hardwire.llm.chiptop` wraps the engine in what a real die needs:
 
 - **Host port.** An SPI target (mode 0) with a small register map: token in, position, start,
-  status, token out, best logit, cycle count. The `IRQ` pin goes high when a token is done.
+  status, token out, best logit, cycle count, clock control (`CLK`, 0x0B) and ROM error count
+  (`ECC`, 0x0C). The `IRQ` pin goes high when a token is done.
+- **Clock.** The die boots on its reference clock pin. A die built with `pll=True` has a clock
+  generator in front of the core:
+  - the host sets the PLL multiplier, enables the PLL and waits for lock;
+  - it then moves the core over through a glitch-free switch, which only goes over to a locked
+    PLL; every register keeps its value;
+  - the PLL itself is the foundry's macro (`llm_pll`). Simulation uses a behavioural model.
+  The IHP test die has no PLL: its core runs straight from the pin, and `CLK` reads "not
+  present".
 - **Chip-to-chip link.** Four data wires, a valid wire and a strobe. Die *k* sends the residual,
   the activation and the best logit so far to die *k+1*, which then starts on its own. Beats are
   four core clocks long and the receiver samples through two-flop synchronizers. Dies therefore
@@ -42,8 +51,15 @@ Every step writes its own files, so a long run can be resumed with `--from STEP`
   - one core and one I/O supply pair per side.
 
 `tests/test_chiptop.py` drives `chip_top` through its pads with the same SPI transactions the
-board firmware uses. It checks a single die and a 3-die chain on the serial link. Tokens and
-logits must equal the integer model, and the `CYCLES` register must equal the cycle model.
+board firmware uses. Tokens and logits must equal the integer model, and the `CYCLES` register
+must equal the cycle model, in five cases:
+- one die with mask-ROM weights;
+- the same die with ECC on its weight ROMs and 40 inverted ROM bits (it stays bit-exact, and the
+  `ECC` register counts the corrected reads);
+- a 3-die chain on the serial link;
+- the same chain on the fast link, each die on its own clock phase;
+- the fast chain again with every die on its own PLL (×4), switched over by the host before
+  the first token.
 
 ## ROM macros made routable
 

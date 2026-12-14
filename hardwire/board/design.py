@@ -194,6 +194,7 @@ def build_big(spec: dict) -> Board:
     lanes = spec.get("lanes", 64)
     B = Board(spec.get("name", "hardwire"), spec=dict(spec))
     B.stack, B.thickness = STACK10, 1.6
+    B.copper = {"In4.Cu": 0.07}                      # 2 oz for the core-supply islands
     B.planes = dict(PLANES_BIG)
     core_a = spec.get("chip_w", 10.0) / spec.get("core_v", 0.75)
     amps12 = n * spec.get("chip_w", 10.0) / 12.0 / 0.88 + 1.0

@@ -409,6 +409,12 @@ def route_board(B, netcode: Dict[str, int], skip=(), log=print, max_exp=400_000)
             x0, y0, x1, y1 = q["x"], q["y"], q["x"] + sx * (q["hw"] + ln), q["y"]
         G._mark(G.occT[0], ("s", x0, y0, x1, y1, 0.0), G.cl + G.tw / 2 + 0.01, code_of(net))
         G._mark(G.occV, ("s", x0, y0, x1, y1, G.tw / 2), G.cl + G.vr + 0.005, code_of(net))
+        # and a via site at the corridor's end, held on every layer, so the pin can always drop to
+        # an inner layer even when other nets crowd the front of the pin row
+        xe, ye = round(x1 / G.g) * G.g, round(y1 / G.g) * G.g
+        for L in range(len(SIG)):
+            G._mark(G.occT[L], ("c", xe, ye, G.vr), G.cl + G.tw / 2 + 0.01, code_of(net))
+        G._mark(G.occV, ("c", xe, ye, G.vr), G.cl + G.vr + 0.005, code_of(net))
     lv, ls = getattr(B, "link_geom", ([], []))
     for (x, y, net) in lv:
         G.add(range(len(SIG)), ("c", x, y, PCB.FANOUT_VIA / 2), code_of(net))

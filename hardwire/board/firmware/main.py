@@ -24,7 +24,8 @@ except ImportError:          # imported by the host-side tests with stand-in pin
 
 ID = 0x48570001
 CS_BASE, IRQ_BASE, MAX_DIES = 6, 14, 8      # direct chip selects; 595 boards take up to 64
-R_ID, R_CTRL, R_TOKEN, R_POS, R_STATUS, R_TOKOUT, R_BESTLO, R_BESTHI, R_CYCLES, R_INFO, R_FRAME = range(11)
+R_ID, R_CTRL, R_TOKEN, R_POS, R_STATUS, R_TOKOUT, R_BESTLO, R_BESTHI, R_CYCLES, R_INFO, R_FRAME, R_CLK = range(12)
+# R_CLK: bits 7..0 PLL multiplier, 8 enable, 9 core on the PLL; reads back 16 lock, 17 present, 18 on the PLL
 START, AUTOSTART, TXAUTO = 1, 2, 4
 
 
@@ -58,6 +59,21 @@ class Board:
             self.n = k + 1
         for k in range(self.n):
             self.wr(k, R_CTRL, (AUTOSTART if k > 0 else 0) | (TXAUTO if k < self.n - 1 else 0))
+        # dies with a PLL boot on the reference clock: set the multiplier, wait for lock, switch over
+        m = getattr(Board, "PLL_MULT", 0)
+        self.on_pll = 0
+        for k in range(self.n if m else 0):
+            self.wr(k, R_CLK, m | 0x100)
+            v = 0
+            for _ in range(1000):
+                v = self.rd(k, R_CLK)
+                if v & (1 << 16) or not v & (1 << 17):
+                    break
+            if not v & (1 << 17) or not v & (1 << 16):
+                continue                         # no PLL on this die, or it did not lock: stay on the reference
+            self.wr(k, R_CLK, m | 0x300)
+            if self.rd(k, R_CLK) & (1 << 18):
+                self.on_pll += 1
         return self.n
 
     def token(self, tok, pos):
@@ -138,6 +154,7 @@ def main():
         cfg = None
     if cfg is not None and cfg.CS == "595":
         Board.MAX = cfg.DIES
+        Board.PLL_MULT = getattr(cfg, "PLL_MULT", 0)
         P = machine.Pin
         sh = ShiftSelect(P(6, P.OUT), P(7, P.OUT, value=0), P(8, P.OUT, value=0), cfg.DIES)
         cs = [sh.pin(k) for k in range(cfg.DIES)]

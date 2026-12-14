@@ -40,13 +40,14 @@ def layers_sexpr(stack):
     return "  (layers\n" + cu + "\n" + USER_LAYERS + "\n  )"
 
 
-def stackup_sexpr(stack, thickness=1.6):
+def stackup_sexpr(stack, thickness=1.6, copper=None):
     n = len(stack)
     d = (thickness - 0.07 - 0.035 * 2 - 0.0175 * (n - 2)) / (n - 1)
     rows = ['      (layer "F.SilkS" (type "Top Silk Screen"))', '      (layer "F.Paste" (type "Top Solder Paste"))',
             '      (layer "F.Mask" (type "Top Solder Mask") (thickness 0.01))']
     for i, (name, _) in enumerate(stack):
-        rows.append(f'      (layer "{name}" (type "copper") (thickness {0.035 if i in (0, n - 1) else 0.0175}))')
+        t = (copper or {}).get(name, 0.035 if i in (0, n - 1) else 0.0175)
+        rows.append(f'      (layer "{name}" (type "copper") (thickness {t}))')
         if i < n - 1:
             kind = "core" if i % 2 else "prepreg"
             rows.append(f'      (layer "dielectric {i + 1}" (type "{kind}") (thickness {d:.4f}) (material "FR4") '
@@ -243,7 +244,7 @@ def write_pcb(B: Board, path: str, routes: str = "", outer_gnd: bool = False):
     out = [f'(kicad_pcb (version 20221018) (generator hardwire)',
            f'  (general (thickness {getattr(B, "thickness", 1.6)}))', '  (paper "A4")', layers_sexpr(getattr(B, "stack", STACK4)),
            f'''  (setup
-{stackup_sexpr(getattr(B, "stack", STACK4), getattr(B, "thickness", 1.6))}
+{stackup_sexpr(getattr(B, "stack", STACK4), getattr(B, "thickness", 1.6), getattr(B, "copper", None))}
     (pad_to_mask_clearance 0)
     (pcbplotparams (layerselection 0x00010fc_ffffffff) (plot_on_all_layers_selection 0x0000000_00000000)
       (disableapertmacros false) (usegerberextensions false) (usegerberattributes true) (usegerberadvancedattributes true)
@@ -273,8 +274,11 @@ def write_pcb(B: Board, path: str, routes: str = "", outer_gnd: bool = False):
     if outer_gnd:
         out.append(zone("GND", netcode["GND"], "F.Cu", (e, e, W - e, H - e), solid=True))
         out.append(zone("GND", netcode["GND"], "B.Cu", (e, e, W - e, H - e), solid=True))
+    for net, layer, box, prio, solid in getattr(B, "extra_zones", []):
+        out.append(zone(net, netcode[net], layer, box, prio=prio, clearance=zc, width=zc, solid=solid))
     out.append(getattr(B, "link_sexpr", ""))
     out.append(getattr(B, "fanout_sexpr", ""))
+    out.append(getattr(B, "power_sexpr", ""))
     out.append(routes)
     out.append(")")
     open(path, "w").write("\n".join(out) + "\n")
@@ -336,14 +340,28 @@ def _seg_rect_dist(x0, y0, x1, y1, r, n=12):
     return min(_rect_dist(x0 + (x1 - x0) * t / n, y0 + (y1 - y0) * t / n, r) for t in range(n + 1))
 
 
-def link_route(B: Board, netcode: Dict[str, int], layer_inner: str = "In2.Cu", lane_pitch: float = 0.4) -> dict:
-    """the chip-to-chip links, routed directly (before the fanout and the autorouter): every link
-    net joins two balls in the outer two columns of neighbouring dies. Outer-column balls run on
-    F.Cu straight out of the package; inner-column balls drop through a via between the two
-    columns (half a pitch down) and run on an inner layer at the same height. Neighbours in a row
-    face each other, so the tracks are straight; at a row end the two dies sit one above the other
-    with their link sides facing the turn channel, and the lanes go round in nested U-turns (the
-    pair with the widest span outermost), so nothing crosses."""
+# propagation delay, ps per mm: microstrip on the outer layers, stripline inside (FR-4)
+PS_PER_MM = {"F.Cu": 5.9, "B.Cu": 5.9}
+PS_PER_MM_INNER = 6.85
+
+
+def _ps(layer, mm):
+    return PS_PER_MM.get(layer, PS_PER_MM_INNER) * mm
+
+
+def link_route(B: Board, netcode: Dict[str, int], layer_h: str = "In2.Cu", layer_v: str = "In7.Cu",
+               slot: float = 0.5) -> dict:
+    """the chip-to-chip links, routed directly (before the fanout and the autorouter). Every link
+    net joins two balls in the outer two columns of neighbouring dies.
+
+    Every ball drops through a via next to it (outer column: just outside the package; inner
+    column: between the two columns, half a pitch down) and the lane runs as stripline on In2.
+    Neighbours in a row face each other, so those lanes are straight. At a row end the two dies sit
+    one above the other, their link sides facing the turn channel: each lane runs out on In2, down
+    (or up) on In7 and back on In2, so horizontal and vertical pieces are on different layers and
+    any lane may turn at any distance. That freedom is used to give every lane of the hop the same
+    delay: a lane with a short vertical run turns further out. The turn positions sit on a 0.5 mm
+    slot grid, so what is left is under a few ps."""
     chip = B.spec.get("chip_name", "hardwire")
     allp = _abs_pads(B)
     count = {}
@@ -362,9 +380,11 @@ def link_route(B: Board, netcode: Dict[str, int], layer_inner: str = "In2.Cu", l
         if net in planes or len(qs) != 2 or qs[0]["i"] == qs[1]["i"] or count[net] != 2:
             continue
         hops.setdefault(tuple(sorted((qs[0]["i"], qs[1]["i"]))), []).append((net, qs[0], qs[1]))
+    delay = {}
 
     def seg(x0, y0, x1, y1, layer, net):
         segs.append((x0, y0, x1, y1, layer, net))
+        delay[net] = delay.get(net, 0.0) + _ps(layer, math.hypot(x1 - x0, y1 - y0))
         out.append(f'  (segment (start {x0:.4f} {y0:.4f}) (end {x1:.4f} {y1:.4f}) (width {tw}) (layer "{layer}") '
                    f'(net {netcode[net]}) (tstamp {_u()}))')
 
@@ -379,16 +399,17 @@ def link_route(B: Board, netcode: Dict[str, int], layer_inner: str = "In2.Cu", l
     def edge_ball(q, pt, off):
         return abs(abs(q["x"] - q["cx"]) - off) < 0.25 * pt
 
-    def start(q, pt, off, net):
-        """(x, y, layer) where the track leaves this ball"""
+    def drop(q, pt, off, net):
+        """F.Cu stub from the ball to its via; returns the via position (where In2 starts)"""
         if edge_ball(q, pt, off):
-            return q["x"], q["y"], "F.Cu"
-        vx, vy = q["x"] + side(q) * pt / 2, q["y"] + pt / 2
+            vx, vy = q["x"] + side(q) * pt / 2, q["y"]
+        else:
+            vx, vy = q["x"] + side(q) * pt / 2, q["y"] + pt / 2
         seg(q["x"], q["y"], vx, vy, "F.Cu", net)
         via(vx, vy, net)
-        return vx, vy, layer_inner
+        return vx, vy
     n_straight = n_turn = 0
-    skipped = []
+    skipped, skew = [], []
     for (ia, ib), nets in hops.items():
         fp = B.parts[ia].footprint
         pt = getattr(fp, "pitch", 1.0)
@@ -400,32 +421,48 @@ def link_route(B: Board, netcode: Dict[str, int], layer_inner: str = "In2.Cu", l
         straight = all(abs(a["y"] - b["y"]) < 1e-3 and side(a) != side(b) for _, a, b in nets)
         if straight:
             for net, a, b in nets:
-                xa, ya, la = start(a, pt, off, net)
-                xb, yb, lb = start(b, pt, off, net)
-                seg(xa, ya, xb, yb, la, net)
+                xa, ya = drop(a, pt, off, net)
+                xb, yb = drop(b, pt, off, net)
+                seg(xa, ya, xb, yb, layer_h, net)
                 n_straight += 1
-            continue
-        if not all(side(a) == side(b) for _, a, b in nets):
+        elif all(side(a) == side(b) for _, a, b in nets):
+            s = side(nets[0][1])
+            edge = nets[0][1]["cx"] + s * off
+            lanes = []
+            for net, a, b in nets:
+                xa, ya = drop(a, pt, off, net)
+                xb, yb = drop(b, pt, off, net)
+                lanes.append([net, xa, ya, xb, yb])
+            vh, vv = _ps(layer_h, 1.0), _ps(layer_v, 1.0)
+            # delay of a lane that turns at distance r beyond the package edge
+            base = {ln[0]: delay[ln[0]] + vv * abs(ln[2] - ln[4]) for ln in lanes}
+
+            def at(ln, r):
+                return base[ln[0]] + vh * (abs(edge + s * r - ln[1]) + abs(edge + s * r - ln[3]))
+            r0 = 1.5
+            target = max(at(ln, r0) for ln in lanes)
+            want = sorted(((target - at(ln, 0.0)) / (2 * vh), k) for k, ln in enumerate(lanes))
+            taken = set()
+            for r_ideal, k in want:
+                m = max(0, int(round((r_ideal - r0) / slot)))
+                while m in taken:
+                    m += 1
+                taken.add(m)
+                net, xa, ya, xb, yb = lanes[k]
+                xv = edge + s * (r0 + m * slot)
+                seg(xa, ya, xv, ya, layer_h, net)
+                via(xv, ya, net)
+                seg(xv, ya, xv, yb, layer_v, net)
+                via(xv, yb, net)
+                seg(xv, yb, xb, yb, layer_h, net)
+                n_turn += 1
+        else:
             skipped += [n for n, _, _ in nets]
             continue
-        s = side(nets[0][1])
-        edge = nets[0][1]["cx"] + s * off
-        for layer_want in ("F.Cu", layer_inner):
-            group = []
-            for net, a, b in nets:
-                if (layer_want == "F.Cu") == edge_ball(a, pt, off):
-                    group.append((net, a, b))
-            ends = []
-            for net, a, b in group:
-                xa, ya, la = start(a, pt, off, net)
-                xb, yb, lb = start(b, pt, off, net)
-                ends.append((abs(ya - yb), net, xa, ya, xb, yb, la))
-            for k, (span, net, xa, ya, xb, yb, la) in enumerate(sorted(ends)):
-                xv = edge + s * (1.5 + k * lane_pitch)
-                seg(xa, ya, xv, ya, la, net)
-                seg(xv, ya, xv, yb, la, net)
-                seg(xv, yb, xb, yb, la, net)
-                n_turn += 1
+        d = [delay[n] for n, _, _ in nets]
+        skew.append((round(max(d) - min(d), 1), "turn" if not straight else "straight"))
+    B.link_skew = skew
+    _check_link_geometry(vias, segs)
     # the supply core of every die (inside the link and host columns/rows): plane balls only
     B.blocks = []
     for i, part in enumerate(B.parts):
@@ -439,7 +476,42 @@ def link_route(B: Board, netcode: Dict[str, int], layer_inner: str = "In2.Cu", l
     B.link_sexpr = "\n".join(out)
     B.link_geom = (vias, segs)
     B.link_nets = sorted({n for nets in hops.values() for n, _, _ in nets} - set(skipped))
-    return dict(straight=n_straight, turns=n_turn, vias=len(vias), skipped=skipped)
+    st = [k for k, kind in skew if kind == "straight"]
+    tu = [k for k, kind in skew if kind == "turn"]
+    return dict(straight=n_straight, turns=n_turn, vias=len(vias), skipped=skipped,
+                skew_ps_straight=max(st) if st else 0.0, skew_ps_turn=max(tu) if tu else 0.0)
+
+
+def _check_link_geometry(vias, segs):
+    """clearances among the link copper itself (KiCad's DRC checks everything again later)"""
+    cl = RULES["clearance"]
+    vr, hw = FANOUT_VIA / 2, RULES["track"] / 2
+    C = 2.0
+    gv, gs = {}, {}
+    for v in vias:
+        gv.setdefault((int(v[0] // C), int(v[1] // C)), []).append(v)
+    for sg in segs:
+        for cx in range(int(min(sg[0], sg[2]) // C), int(max(sg[0], sg[2]) // C) + 1):
+            for cy in range(int(min(sg[1], sg[3]) // C), int(max(sg[1], sg[3]) // C) + 1):
+                gs.setdefault((cx, cy), []).append(sg)
+    bad = []
+    for (x, y, n) in vias:
+        for cx in (int(x // C) - 1, int(x // C), int(x // C) + 1):
+            for cy in (int(y // C) - 1, int(y // C), int(y // C) + 1):
+                for (x2, y2, n2) in gv.get((cx, cy), ()):
+                    if n2 != n and math.hypot(x2 - x, y2 - y) < 2 * vr + cl - 1e-6:
+                        bad.append(("via-via", n, n2, x, y))
+                for sg in gs.get((cx, cy), ()):
+                    if sg[5] != n and _pt_seg(x, y, *sg[:4]) < vr + hw + cl - 1e-6:
+                        bad.append(("via-track", n, sg[5], x, y))
+    for key, lst in gs.items():
+        for i in range(len(lst)):
+            for j in range(i + 1, len(lst)):
+                a, b = lst[i], lst[j]
+                if a[4] == b[4] and a[5] != b[5] and _seg_seg(a, b, 8) < 2 * hw + cl - 1e-6:
+                    bad.append(("track-track", a[5], b[5], a[0], a[1]))
+    if bad:
+        raise RuntimeError(f"link routing breaks clearance in {len(bad)} places, e.g. {bad[:3]}")
 
 
 def _pt_seg(px, py, x0, y0, x1, y1):
@@ -662,7 +734,7 @@ def place_big(B: Board) -> Tuple[float, float]:
     rows = -(-n // per)
     chip_fp = next(p.footprint for p in B.parts if p.value == B.spec.get("chip_name", "hardwire"))
     cs = chip_fp.body[0]
-    gap_x, host_w, turn = 14.0, 72.0, 22.0
+    gap_x, host_w, turn = 14.0, 72.0, 38.0
     pitch_x = cs + gap_x
     pitch_y = cs + 13.5 + 20.0
     W = host_w + turn + per * pitch_x - gap_x + turn
@@ -720,7 +792,7 @@ def place_big(B: Board) -> Tuple[float, float]:
         fix(first("SWD"), 58.0, H - 8.0, 90)
     for j, i in enumerate(i for i in mg if B.parts[i].value == "74HC595"):
         # register j drives the chip selects of die row j: put it at the west end of that row
-        fix(i, host_w - 10.0, round(centres[min(8 * j, n - 1)][1] / 0.2) * 0.2, 0)
+        fix(i, host_w - 10.0, round(centres[min(8 * j, n - 1)][1] / 0.2) * 0.2, 180)   # outputs face the dies
     rest = [i for i in range(len(B.parts)) if i not in pos]
     rest.sort(key=lambda i: (0 if B.parts[i].ref == "C" else 1, i))
     for i in rest:

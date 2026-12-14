@@ -20,6 +20,17 @@ Host port (SPI mode 0, MSB first; SCK at most clk/10: it is oversampled in the c
     0x05  TOK_OUT  best token so far    0x06/0x07  best logit bits 31..0 / 47..32 (sign-extended)
     0x08  CYCLES   clock cycles of the last token
     0x09  INFO     lanes << 24 | model dim      0x0A  FRAME  link frame length in bits
+    0x0B  CLK      write: bits 7..0 PLL multiplier, bit8 PLL enable, bit9 run the core from the PLL
+                   read:  the same, plus bit16 PLL locked, bit17 PLL present, bit18 core on the PLL
+    0x0C  ECC      bits 15..0 weight-ROM reads corrected by ECC (saturating), bit16 a read had two
+                   bad bits in one code word (uncorrectable); any write clears both
+
+Clock: the die boots on its reference clock pin (the board's 100 MHz oscillator). A die built with
+a PLL (pll=True) has the core clock come from llm_clkgen: the host programs the multiplier, enables
+the PLL, waits for lock and then moves the core over with a glitch-free switch (no short pulses;
+every register keeps its value). The PLL itself is the foundry's macro (module llm_pll, a
+behavioural model for simulation); the switch only goes over while the PLL reports lock. Without a
+PLL the core runs straight from the pin and CLK reads "not present".
 
 Link (daisy chain, die k TX -> die k+1 RX): LANES data wires, a valid wire and a strobe that
 toggles once per LANES-bit beat; a beat takes 4 core clocks (data, strobe, hold, hold), so the
@@ -309,7 +320,8 @@ module llm_soc #(parameter MEMDIR = "./")(
   input wire clk, input wire rst_n,
   input wire sck, input wire cs_n, input wire mosi, output wire miso, output wire miso_oe, output wire irq,
   input wire rx_strobe, input wire rx_valid, input wire [@LANES@-1:0] rx_d,
-  output wire tx_strobe, output wire tx_valid, output wire [@LANES@-1:0] tx_d
+  output wire tx_strobe, output wire tx_valid, output wire [@LANES@-1:0] tx_d,
+  output reg [9:0] clkcfg, input wire [2:0] clkstat
 );
   localparam FB = @POSW@ + 2*@TOKW@ + 48 + @DIM@*@XW@ + @DIM@*@AB@;
   wire wr; wire [7:0] addr; wire [31:0] wdata; reg [31:0] rdata;
@@ -319,10 +331,12 @@ module llm_soc #(parameter MEMDIR = "./")(
   reg [@DIM@*@XW@-1:0] x_r; reg [@DIM@*@AB@-1:0] a_r; reg signed [47:0] best_r; reg [@TOKW@-1:0] besti_r;
   reg rx_full; reg [31:0] cyc, cyc_last;
   wire done, busy; wire [@TOKW@-1:0] tok_out; wire signed [47:0] best_logit;
+  wire rom_ce, rom_ue; reg [15:0] ecc_n; reg ecc_bad;
   wire [@DIM@*@XW@-1:0] x_out; wire [@DIM@*@AB@-1:0] a_out;
   llm_chip #(.MEMDIR(MEMDIR)) chip(.clk(clk), .rst_n(rst_n), .start(start_r), .tok_in(tok_r), .pos_in(pos_r),
     .done(done), .tok_out(tok_out), .best_logit(best_logit), .busy(busy),
-    .x_in(x_r), .x_out(x_out), .a_in(a_r), .a_out(a_out), .best_in(best_r), .besti_in(besti_r));
+    .x_in(x_r), .x_out(x_out), .a_in(a_r), .a_out(a_out), .best_in(best_r), .besti_in(besti_r),
+    .rom_ce(rom_ce), .rom_ue(rom_ue));
   wire [FB-1:0] rx_frame; wire rx_got, tx_busy;
   reg tx_go;
   @LINKRX@ #(.FB(FB), .L(@LANES@)) rx(.clk(clk), .rst_n(rst_n), .strobe(rx_strobe), .valid(rx_valid), .d(rx_d),
@@ -343,22 +357,29 @@ module llm_soc #(parameter MEMDIR = "./")(
       8'h08: rdata = cyc_last;
       8'h09: rdata = {8'd@LANES@, 8'd@FAST@, 16'd@DIM@};
       8'h0A: rdata = FB;
+      8'h0B: rdata = {13'd0, clkstat, 6'd0, clkcfg};
+      8'h0C: rdata = {15'd0, ecc_bad, ecc_n};
       default: rdata = 32'd0;
     endcase
   end
   always @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
       tok_r <= 0; pos_r <= 0; autostart <= 0; txauto <= 0; done_f <= 0; start_r <= 0; tx_go <= 0;
-      x_r <= 0; a_r <= 0; best_r <= 0; besti_r <= 0; rx_full <= 0; cyc <= 0; cyc_last <= 0;
+      x_r <= 0; a_r <= 0; best_r <= 0; besti_r <= 0; rx_full <= 0; cyc <= 0; cyc_last <= 0; clkcfg <= 0;
+      ecc_n <= 0; ecc_bad <= 0;
     end else begin
       start_r <= 0;
       tx_go <= 0;
       if (busy) cyc <= cyc + 1;
+      if (busy && rom_ce && ecc_n != 16'hFFFF) ecc_n <= ecc_n + 1;
+      if (busy && rom_ue) ecc_bad <= 1;
       if (wr) case (addr)
         8'h01: begin autostart <= wdata[1]; txauto <= wdata[2]; done_f <= 0;
                      if (wdata[0]) begin start_r <= 1; done_f <= 0; cyc <= 0; end end
         8'h02: tok_r <= wdata[@TOKW@-1:0];
         8'h03: pos_r <= wdata[@POSW@-1:0];
+        8'h0B: clkcfg <= wdata[9:0];
+        8'h0C: begin ecc_n <= 0; ecc_bad <= 0; end
         default: ;
       endcase
       if (rx_got) begin
@@ -392,6 +413,64 @@ def gen_soc(rep: Dict, lanes: int = 4, fast: bool = False) -> str:
                      LINKTX="llm_link_tx_fast" if fast else "llm_link_tx").items():
         s = s.replace(f"@{k}@", str(v))
     return s
+
+
+CLKGEN_PLL = """
+// ---------------------------------------------------------------- clock: PLL + glitch-free switch
+module llm_clkgen(input wire ref_clk, input wire rst_n, input wire [9:0] cfg, output wire core_clk,
+                  output wire [2:0] stat);
+  wire pll_clk, lock;
+  llm_pll pll(.ref_clk(ref_clk), .en(cfg[8]), .mult(cfg[7:0]), .clk_out(pll_clk), .lock(lock));
+  // lock seen from the reference domain: the switch only goes over to a locked PLL
+  reg l0, l1;
+  always @(posedge ref_clk or negedge rst_n) if (!rst_n) {l1, l0} <= 2'b00; else {l1, l0} <= {l0, lock};
+  wire sel = cfg[9] & l1;
+  // classic two-flop-per-side switch: one side lets go (on its falling edge) before the other takes over
+  reg q0a, q0b, q1a, q1b;
+  always @(posedge ref_clk or negedge rst_n) if (!rst_n) q0a <= 1'b1; else q0a <= ~sel & ~q1b;
+  always @(negedge ref_clk or negedge rst_n) if (!rst_n) q0b <= 1'b1; else q0b <= q0a;
+  always @(posedge pll_clk or negedge rst_n) if (!rst_n) q1a <= 1'b0; else q1a <= sel & ~q0b;
+  always @(negedge pll_clk or negedge rst_n) if (!rst_n) q1b <= 1'b0; else q1b <= q1a;
+  assign core_clk = (ref_clk & q0b) | (pll_clk & q1b);
+  assign stat = {q1b, 1'b1, l1};
+endmodule
+"""
+
+CLKGEN_NONE = """
+// ---------------------------------------------------------------- clock: straight from the pin (no PLL)
+module llm_clkgen(input wire ref_clk, input wire rst_n, input wire [9:0] cfg, output wire core_clk,
+                  output wire [2:0] stat);
+  assign core_clk = ref_clk;
+  assign stat = 3'b000;
+endmodule
+"""
+
+PLL_MODEL = """
+// behavioural model of the foundry PLL macro (simulation only): measures the reference period,
+// runs at reference x mult, reports lock after 16 reference cycles
+module llm_pll(input wire ref_clk, input wire en, input wire [7:0] mult, output reg clk_out, output reg lock);
+  realtime t_last, period;
+  integer cnt;
+  initial begin clk_out = 1'b0; lock = 1'b0; t_last = 0; period = 0; cnt = 0; end
+  always @(posedge ref_clk) begin
+    if (!en) begin lock <= 1'b0; cnt = 0; end
+    else begin
+      if (t_last > 0) period = $realtime - t_last;
+      t_last = $realtime;
+      if (cnt < 16) cnt = cnt + 1;
+      lock <= (cnt >= 16);
+    end
+  end
+  always begin
+    if (en && period > 0 && mult != 0) begin
+      #(period / (2.0 * mult)) clk_out = ~clk_out;
+    end else begin
+      clk_out = 1'b0;
+      @(posedge ref_clk);
+    end
+  end
+endmodule
+"""
 
 
 # ------------------------------------------------------------------ pad ring
@@ -444,10 +523,12 @@ def gen_pads(rep: Dict, lanes: int = 4) -> str:
 module chip_top #(parameter MEMDIR = "./")({ports});
 {chr(10).join(core)}
   wire c_miso_oe;
+  wire core_clk; wire [9:0] clkcfg; wire [2:0] clkstat;
 {chr(10).join(inst)}
-  llm_soc #(.MEMDIR(MEMDIR)) soc(.clk(c_clk), .rst_n(c_rst_n), .sck(c_sck), .cs_n(c_cs_n), .mosi(c_mosi),
+  llm_clkgen clkgen(.ref_clk(c_clk), .rst_n(c_rst_n), .cfg(clkcfg), .core_clk(core_clk), .stat(clkstat));
+  llm_soc #(.MEMDIR(MEMDIR)) soc(.clk(core_clk), .rst_n(c_rst_n), .sck(c_sck), .cs_n(c_cs_n), .mosi(c_mosi),
     .miso(c_miso), .miso_oe(c_miso_oe), .irq(c_irq), .rx_strobe(c_rx_strobe), .rx_valid(c_rx_valid), .rx_d({rx}),
-    .tx_strobe(c_tx_strobe), .tx_valid(c_tx_valid), .tx_d({tx}));
+    .tx_strobe(c_tx_strobe), .tx_valid(c_tx_valid), .tx_d({tx}), .clkcfg(clkcfg), .clkstat(clkstat));
 endmodule
 """
 
@@ -472,17 +553,18 @@ def link_seconds(fb: int, lanes: int, fast: bool, f_hz: float, latency_ns: float
     return beats * (1 if fast else 4) / f_hz + (4 / f_hz) + latency_ns * 1e-9
 
 
-def write_top(out: str, im, lanes: int = 4, platform_dir: str = None, fast: bool = False) -> Dict:
+def write_top(out: str, im, lanes: int = 4, platform_dir: str = None, fast: bool = False, pll: bool = False) -> Dict:
     """write chip_top.v (soc + pads + memories) and sim_models.v next to engine.v; returns a summary"""
     from .engine_rtl import engine_params
     rep = engine_params(im.params)
     cat = sram_catalog(platform_dir) if platform_dir else []
     mem_v, macros, sims = gen_memories(rep, cat)
     open(os.path.join(out, "chip_top.v"), "w").write(
-        "// generated by hardwire.llm.chiptop\n" + mem_v + gen_soc(rep, lanes, fast) + gen_pads(rep, lanes))
-    open(os.path.join(out, "sim_models.v"), "w").write(IO_SIM + sims)
+        "// generated by hardwire.llm.chiptop\n" + mem_v + gen_soc(rep, lanes, fast) +
+        (CLKGEN_PLL if pll else CLKGEN_NONE) + gen_pads(rep, lanes))
+    open(os.path.join(out, "sim_models.v"), "w").write(IO_SIM + sims + (PLL_MODEL if pll else ""))
     return dict(sram_macros=macros, frame_bits=frame_bits(rep), lanes=lanes, fast_link=fast, pads=pad_list(lanes),
-                rep=rep)
+                rep=rep, pll=pll)
 
 
 # ------------------------------------------------------------------ board-level simulation
@@ -537,6 +619,16 @@ module tb;
       rd(k, 8'h00, v);
       if (v != 32'h@ID@) begin $display("BAD ID die %0d: %h", k, v); $finish; end
       wr(k, 8'h01, ((k > 0) ? 2 : 0) | ((k < @N@ - 1) ? 4 : 0));
+      if (@MULT@ > 0) begin                               // PLL bring-up, as the firmware does it
+        wr(k, 8'h0B, @MULT@ | 32'h100);
+        rd(k, 8'h0B, v);
+        while (!v[16]) rd(k, 8'h0B, v);
+        if (!v[17]) begin $display("die %0d has no PLL", k); $finish; end
+        wr(k, 8'h0B, @MULT@ | 32'h300);
+        rd(k, 8'h0B, v);
+        if (!v[18]) begin $display("die %0d did not switch to its PLL: %h", k, v); $finish; end
+        $display("die %0d on its PLL, x%0d", k, @MULT@);
+      end
     end
     cur = prompt[0];
     for (pos = 0; pos < @STEPS@; pos = pos + 1) begin
@@ -555,6 +647,7 @@ module tb;
         if (v == @STOP@) pos = @STEPS@;
       end
     end
+    for (k = 0; k < @N@; k = k + 1) begin rd(k, 8'h0C, v); $fwrite(f, "E %0d %0d\n", k, v); end
     $fclose(f);
     $display("SIM DONE");
     $finish;
@@ -583,15 +676,26 @@ def prefix_modules(text: str, prefix: str) -> str:
 
 
 def prepare_die(d: str, im, lanes: int = 4, platform_dir: str = None, mask_rom: bool = False,
-                fast: bool = False) -> Dict:
+                fast: bool = False, pll: bool = False, rom_ecc: bool = False, rom_faults: int = 0, seed: int = 1) -> Dict:
     """write everything one die needs next to its images in folder d: engine, chip top, ROM banks"""
     from .engine_rtl import gen_engine
     from ..rom.emit import emit, emit_tables
     open(os.path.join(d, "llm_engine.v"), "w").write(gen_engine(im.params))
-    info = write_top(d, im, lanes, platform_dir, fast)
+    info = write_top(d, im, lanes, platform_dir, fast, pll)
     files = ["llm_engine.v", "chip_top.v"]
     if mask_rom:
-        e = emit(im, os.path.join(d, "rom"), gds=False)
+        flips = {}
+        if rom_faults:
+            # manufacturing defects: single bits of the stored weight ROM inverted, each in its own word
+            import random
+            from ..rom.bank import ecc_width
+            rng = random.Random(seed)
+            P = im.params
+            wb = P["R"] * 8 * P["WBL"]
+            sw = ecc_width(wb) if rom_ecc else wb
+            words = rng.sample(range(len(im.wrom)), min(rom_faults, len(im.wrom)))
+            flips["llm_wrom"] = [(rng.randrange(P["NB"]), w, rng.randrange(sw)) for w in words]
+        e = emit(im, os.path.join(d, "rom"), gds=False, ecc=rom_ecc, flips=flips)
         t = emit_tables(im, os.path.join(d, "rom"), gds=False)
         files += [os.path.relpath(f, d) for f in e["files"] + t["files"]]
     info["files"] = files
@@ -599,10 +703,16 @@ def prepare_die(d: str, im, lanes: int = 4, platform_dir: str = None, mask_rom: 
 
 
 def simulate_board(out: str, ims, die_dirs, prompt, steps, stop=1, lanes=4, platform_dir=None,
-                   mask_rom=False, timeout=6 * 3600, fast=False, phase_ns=0.0):
+                   mask_rom=False, timeout=6 * 3600, fast=False, phase_ns=0.0, pll_mult=0, rom_ecc=False,
+                   rom_faults=0):
     """N dies of chip_top (pads included) on one board: daisy-chained links, one SPI bus with a chip
     select per die, driven by the transactions the board firmware uses. Returns rows of
-    dict(pos, cycles per die, tok, best)."""
+    dict(pos, cycles per die, tok, best).
+    pll_mult > 0: the dies get a PLL; the host boots them on the reference clock, sets the
+    multiplier, waits for lock and moves every core onto its PLL before the first token.
+    rom_ecc / rom_faults (mask_rom only): weight ROMs with ECC, and that many single-bit defects
+    put into each die's weight ROM; the ECC register of every die is read at the end
+    (returned as rows[i]["ecc"] on the last row)."""
     import shutil
     import subprocess
     import time
@@ -612,7 +722,8 @@ def simulate_board(out: str, ims, die_dirs, prompt, steps, stop=1, lanes=4, plat
         defs += ["-DMASK_ROM", "-DMASK_ROM_TABLES"]
     sims = set()
     for k, (im, d) in enumerate(zip(ims, die_dirs)):
-        info = prepare_die(d, im, lanes, platform_dir, mask_rom, fast)
+        info = prepare_die(d, im, lanes, platform_dir, mask_rom, fast, pll=pll_mult > 0, rom_ecc=rom_ecc,
+                           rom_faults=rom_faults, seed=k + 1)
         text = "\n".join(open(os.path.join(d, f)).read() for f in info["files"])
         open(os.path.join(out, f"die{k}_all.v"), "w").write(prefix_modules(text, f"d{k}"))
         srcs.append(f"die{k}_all.v")
@@ -626,7 +737,8 @@ def simulate_board(out: str, ims, die_dirs, prompt, steps, stop=1, lanes=4, plat
         f"  assign #({k * phase_ns:.3f}) dclk[{k}] = clk;" if k * phase_ns else f"  assign dclk[{k}] = clk;"
         for k in range(n)]
     tb = BOARD_TB.replace("@DIES@", "\n".join(clocks + dies))
-    for k_, v in dict(N=n, L=lanes, TOKW=tokw, PLEN=len(prompt), STEPS=steps, STOP=stop, ID=f"{ID:08x}").items():
+    for k_, v in dict(N=n, L=lanes, TOKW=tokw, PLEN=len(prompt), STEPS=steps, STOP=stop, ID=f"{ID:08x}",
+                      MULT=pll_mult).items():
         tb = tb.replace(f"@{k_}@", str(v))
     open(os.path.join(out, "tb_board.v"), "w").write(tb)
     with open(os.path.join(out, "prompt.hex"), "w") as fh:
@@ -642,12 +754,18 @@ def simulate_board(out: str, ims, die_dirs, prompt, steps, stop=1, lanes=4, plat
     r = subprocess.run(["./obj_dir/simv"], cwd=out, capture_output=True, text=True, timeout=timeout)
     if "SIM DONE" not in r.stdout:
         raise RuntimeError("simulation failed:\n" + (r.stdout + r.stderr)[-4000:])
-    rows = []
+    rows, ecc = [], {}
     for line in open(os.path.join(out, "board_out.txt")):
+        if line.startswith("E "):
+            _, k, val = line.split()
+            ecc[int(k)] = dict(corrected=int(val) & 0xFFFF, uncorrectable=bool(int(val) >> 16 & 1))
+            continue
         v = [int(x) for x in line.split()]
         if v:
             rows.append(dict(pos=v[0], cycles=v[1:-2], tok=v[-2], best=v[-1]))
     shutil.rmtree(os.path.join(out, "obj_dir"), ignore_errors=True)
+    if rows:
+        rows[-1]["ecc"] = ecc
     return rows, time.time() - t0
 
 

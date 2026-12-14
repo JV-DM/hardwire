@@ -56,6 +56,19 @@ def main():
     assert all((abs(x) + 13) ** 2 + (abs(y) + 16.5) ** 2 <= r * r + 1e-6 for x, y in fields)
     print(f"wafer: kimi-k2 ternary at 3 nm on {w['regions_used']} of {w['fields_on_wafer']} fields, "
           f"estimated yield {100 * w['yield_estimate']:.0f}%")
+    # several long-context users: KV cache in HBM beside the dies instead of on-chip SRAM
+    s1m = M.load_shape("kimi-k2", 1048576)
+    sr = M.plan(s1m, "n3", 2, users=1)
+    hb = M.plan(s1m, "n3", 2, users=32, kv_mem="hbm")
+    t = hb.totals
+    assert t["kv_mm2"] == 0 and t["hbm_stacks"] > 0 and t["dies"] < sr.totals["dies"]
+    assert abs(t["hbm_kv_gb"] - 32 * sr.totals["kv_bits"] / 8e9) / t["hbm_kv_gb"] < 0.01
+    assert t["tokens_per_s_all_users"] > 4 * sr.totals["tokens_per_s_all_users"]
+    assert all(d.hbm_stacks * M.HBM["gb"] * 8e9 >= d.kv_ext_bits for d in hb.dies)
+    print(f"kimi-k2 at 1M tokens, 3 nm: on-chip cache, 1 user: {sr.totals['dies']} dies, "
+          f"{sr.totals['tokens_per_s_all_users']:.0f} tokens/s; HBM cache, 32 users: {t['dies']} dies + "
+          f"{t['hbm_stacks']} stacks, {t['tokens_per_s_all_users']:,.0f} tokens/s "
+          f"({t['tokens_per_s_one_user']:.0f} per user)")
     print("OK")
 
 

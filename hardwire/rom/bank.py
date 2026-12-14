@@ -106,11 +106,93 @@ endmodule
 """
 
 
-def wrapper_verilog(name, p: BankPlan, macro_names, comb=False):
+# ------------------------------------------------------------------ ECC (SECDED Hamming per chunk)
+ECC_CHUNK = 64
+
+
+def _ecc_layout(k):
+    """data bits -> Hamming positions (1-based, skipping powers of two) and the number of check bits"""
+    r = 0
+    while (1 << r) < k + r + 1:
+        r += 1
+    pos, p = [], 1
+    while len(pos) < k:
+        if p & (p - 1):
+            pos.append(p)
+        p += 1
+    return pos, r
+
+
+def ecc_chunks(width, chunk=ECC_CHUNK):
+    """[(first data bit, data bits, check bits incl. overall parity)] covering a word"""
+    out, b = [], 0
+    while b < width:
+        k = min(chunk, width - b)
+        out.append((b, k, _ecc_layout(k)[1] + 1))
+        b += k
+    return out
+
+
+def ecc_width(width, chunk=ECC_CHUNK):
+    return width + sum(c for _, _, c in ecc_chunks(width, chunk))
+
+
+def ecc_encode(v, width, chunk=ECC_CHUNK):
+    """stored word: the data bits, then every chunk's check bits and overall parity"""
+    out, sh = v, width
+    for b, k, c in ecc_chunks(width, chunk):
+        pos, r = _ecc_layout(k)
+        d = [(v >> (b + j)) & 1 for j in range(k)]
+        chk = [0] * r
+        for j, ps in enumerate(pos):
+            if d[j]:
+                for i in range(r):
+                    if ps >> i & 1:
+                        chk[i] ^= 1
+        par = (sum(d) + sum(chk)) & 1
+        for i, x in enumerate(chk + [par]):
+            out |= x << (sh + i)
+        sh += c
+    return out
+
+
+def ecc_decoder_verilog(width, chunk=ECC_CHUNK):
+    """combinational SECDED decode of `raw` (stored word) into `fix` (data), `ce`, `ue`"""
+    lines, ces, ues, sh = [], [], [], width
+    for n, (b, k, c) in enumerate(ecc_chunks(width, chunk)):
+        pos, r = _ecc_layout(k)
+        for i in range(r):
+            terms = [f"raw[{b + j}]" for j, ps in enumerate(pos) if ps >> i & 1] + [f"raw[{sh + i}]"]
+            lines.append(f"  wire s{n}_{i} = {' ^ '.join(terms)};")
+        allb = [f"raw[{b + j}]" for j in range(k)] + [f"raw[{sh + i}]" for i in range(c)]
+        lines.append(f"  wire [{r - 1}:0] syn{n} = {{{', '.join(f's{n}_{i}' for i in reversed(range(r)))}}};")
+        lines.append(f"  wire par{n} = ^{{{', '.join(allb)}}};")
+        for j, ps in enumerate(pos):
+            lines.append(f"  assign fix[{b + j}] = raw[{b + j}] ^ (par{n} && syn{n} == {r}'d{ps});")
+        ces.append(f"par{n}")
+        ues.append(f"(!par{n} && syn{n} != 0)")
+        sh += c
+    lines.append(f"  assign ce = {' | '.join(ces)};")
+    lines.append(f"  assign ue = {' | '.join(ues)};")
+    return "\n".join(lines)
+
+
+def wrapper_verilog(name, p: BankPlan, macro_names, comb=False, data_width=None):
     """comb=False: registered output (data the cycle after the address, like the weight ROMs).
+    data_width < p.width: the stored word carries ECC check bits (ecc_encode); the wrapper corrects
+    any single bit per chunk on the way to the output register and raises ce (corrected) or ue
+    (two bits wrong in a chunk) for that read.
     comb=True : the sampling latch drives q directly, so data arrives in the same cycle as its
     address (address settles while clk is high, the array evaluates while clk is low); this reads
     like an asynchronous table to logic that registers it on the next rising edge."""
+    dw = data_width or p.width
+    if dw == p.width:
+        out_logic = ("  assign q = dl;" if comb else "  always @(posedge clk) q <= dl;") + \
+            "\n  assign ce = 1'b0;\n  assign ue = 1'b0;"
+    else:
+        out_logic = ("  wire [{0}:0] raw = dl;\n  wire [{1}:0] fix; wire ce_n, ue_n;\n".format(p.width - 1, dw - 1) +
+                     ecc_decoder_verilog(dw).replace("assign ce =", "assign ce_n =").replace("assign ue =", "assign ue_n =") +
+                     "\n  always @(posedge clk) begin q <= fix; ce <= ce_n; ue <= ue_n; end")
     aw = max(1, (p.words - 1).bit_length())
     rw = max(1, (p.seg_rows - 1).bit_length())
     sw = max(1, (p.nseg - 1).bit_length())
@@ -122,7 +204,8 @@ def wrapper_verilog(name, p: BankPlan, macro_names, comb=False):
     andt = " & ".join(f"bl{s}" for s in range(p.nseg))
     return f"""// synchronous mask ROM {name}: {p.words} words x {p.width} bits, {p.nseg} segment(s) of
 // {p.seg_rows} rows x {p.cols} columns (column mux {p.mux}). Address in cycle n -> data in cycle n+1.
-module {name}(input wire clk, input wire [{aw - 1}:0] a, output {"wire" if comb else "reg"} [{p.width - 1}:0] q);
+module {name}(input wire clk, input wire [{aw - 1}:0] a, output {"wire" if comb else "reg"} [{dw - 1}:0] q,
+  output {"wire" if comb or dw == p.width else "reg"} ce, output {"wire" if comb or dw == p.width else "reg"} ue);
   // precharge while clk is high, evaluate while clk is low, capture on the rising edge
   wire pre_n = ~clk;
   wire [{aw - 1}:0] prow = a >> {int(math.log2(p.mux))};
@@ -138,14 +221,23 @@ module {name}(input wire clk, input wire [{aw - 1}:0] a, output {"wire" if comb 
   always @* for (j = 0; j < {p.width}; j = j + 1) d[j] = bits[j * {p.mux} + col_sel];
   // sampler: transparent while evaluating (clk low), closed when precharge restarts
   always @* if (!clk) dl = d;
-  {"assign q = dl;" if comb else "always @(posedge clk) q <= dl;"}
+{out_logic}
 endmodule
 """
 
 
-def build(image, width, name, outdir, seg_rows=256, gds=True, comb=False):
-    """Hardens one bank: per-segment GDS + behavioural views + wrapper. Returns a summary."""
+def build(image, width, name, outdir, seg_rows=256, gds=True, comb=False, ecc=False, flips=()):
+    """Hardens one bank: per-segment GDS + behavioural views + wrapper. Returns a summary.
+    ecc: store SECDED check bits with every word (ECC_CHUNK data bits per code); flips: (word, bit)
+    pairs of the stored image to invert, to model manufacturing defects in tests."""
     os.makedirs(outdir, exist_ok=True)
+    data_width = width
+    if ecc:
+        image = [ecc_encode(v, width) for v in image]
+        width = ecc_width(width)
+    image = list(image)
+    for w, bit in flips:
+        image[w] ^= 1 << bit
     p = plan(len(image), width, seg_rows)
     segs = segment_bits(image, p)
     mnames, area, vlog = [], 0.0, []
@@ -158,14 +250,14 @@ def build(image, width, name, outdir, seg_rows=256, gds=True, comb=False):
             L.write(os.path.join(outdir, mn + ".gds"))
             area += L.area_um2()
             _write_views(L, outdir)
-    wrap = wrapper_verilog(name, p, mnames, comb)
+    wrap = wrapper_verilog(name, p, mnames, comb, data_width)
     vlog.append(wrap)
     with open(os.path.join(outdir, name + ".v"), "w") as f:
         f.write("\n".join(vlog))
     # the wrapper alone, for synthesis (the arrays are hard macros: LEF/Liberty views)
     with open(os.path.join(outdir, name + "_wrap.v"), "w") as f:
         f.write(wrap)
-    return dict(plan=p, macros=mnames, macro_area_um2=area, verilog=os.path.join(outdir, name + ".v"),
+    return dict(plan=p, macros=mnames, macro_area_um2=area, verilog=os.path.join(outdir, name + ".v"), stored_width=width,
                 wrapper=os.path.join(outdir, name + "_wrap.v"))
 
 

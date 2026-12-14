@@ -56,6 +56,14 @@ LINKS = {
 }
 
 RETICLE_MM2 = 26 * 33           # largest exposure field; practical dies stay below it
+ROM_ECC_FIXES = 0.6             # share of ROM-array defects that ECC corrects (assumption, see plan())
+
+# KV cache in HBM next to each die (kv_mem="hbm"), for several long-context users. HBM3E 12-high:
+# 36 GB, ~1.2 TB/s per stack (vendor figures); contract price ~$12-15/GB in 2026 (analyst figures;
+# spot has traded far higher). PHY area per stack on the logic die, the most stacks one die's
+# edge takes, read energy and the 2.5D (CoWoS-class) package per die are estimates.
+HBM = dict(label="HBM3E 12-high", gb=36.0, tbps=1.2, efficiency=0.8, usd_per_gb=13.0, phy_mm2=12.0,
+           max_stacks=6, pj_bit=4.0, idle_w=2.0, package_usd=900.0)
 
 # Energy (pJ) and leakage, order-of-magnitude estimates. 130 nm ROM read from the bitline
 # characterization (C*V^2 of a 256-row bitline); other values scaled from published 45 nm
@@ -371,6 +379,8 @@ class Die:
     config: Dict = field(default_factory=dict)
     area: Dict = field(default_factory=dict)
     cycles: float = 0.0
+    hbm_stacks: int = 0                  # kv_mem="hbm": stacks next to this die
+    kv_ext_bits: int = 0                 # kv_mem="hbm": KV-cache bits held in them (all users)
 
 
 def _best_config(ops, logic_budget_um2_130, wbits, seq_len, heads, objective="balanced"):
@@ -423,6 +433,7 @@ class Plan:
     context: int
     users: int
     max_die_mm2: float
+    kv_mem: str
     params: int
     active_params: int
     dies: List[Die]
@@ -453,8 +464,13 @@ def wafer_fields(diameter_mm=300.0, edge_mm=3.0, fw=26.0, fh=33.0):
 
 def plan(shape: Shape, node="n5", wbits=4, head_bits=8, kv_bits=12, users=1, max_die_mm2=800.0,
          link="board", logic_fraction=0.25, clock_mhz=None, objective="balanced", wafer=False,
-         defect_density=None) -> Plan:
+         defect_density=None, kv_mem="sram") -> Plan:
+    """kv_mem: "sram" keeps every user's KV cache on the dies (the default); "hbm" keeps it in HBM
+    stacks beside the dies that hold attention layers, which suits several long-context users"""
     N = dict(NODES[node])
+    hbm = kv_mem == "hbm"
+    if hbm and wafer:
+        raise SystemExit("kv_mem='hbm' is for chips on boards/interposers, not wafer-scale")
     if wafer:
         link = "wafer"
         fw, fh, mg = WAFER["field_w_mm"], WAFER["field_h_mm"], WAFER["stitch_margin_mm"]
@@ -464,14 +480,14 @@ def plan(shape: Shape, node="n5", wbits=4, head_bits=8, kv_bits=12, users=1, max
     L = LINKS[link]
     lane = 2 if wbits <= 2 else 4 if wbits <= 4 else 8
     clk = (clock_mhz or N["clock_mhz"]) * 1e6
-    usable = max_die_mm2 - N["io_mm2"]
+    usable = max_die_mm2 - N["io_mm2"] - (HBM["max_stacks"] * HBM["phy_mm2"] if hbm else 0.0)
     mem_cap = usable * (1 - logic_fraction) * 1e6           # um^2 for ROM + KV per die
     notes = []
 
     def mem_um2(b: Block, frac=1.0):
         bits = b.weights * (head_bits if b.head else lane) * frac
         kv = b.kv_values * min(shape.seq_len, b.window or shape.seq_len) * kv_bits * users * frac
-        return bits * N["rom"] + kv * N["sram"], int(bits), int(kv)
+        return bits * N["rom"] + (0.0 if hbm else kv * N["sram"]), int(bits), int(kv)
 
     # ---- pack work items into dies, filling each die before opening the next.
     # A block that does not fit the space left is split: a mixture-of-experts layer into
@@ -544,6 +560,9 @@ def plan(shape: Shape, node="n5", wbits=4, head_bits=8, kv_bits=12, users=1, max
         moe_notes = [n_ for n_ in notes if "experts over" in n_]
         notes = [n_ for n_ in notes if "experts over" not in n_]
         notes.append(f"{len(moe_notes)} mixture-of-experts layers split across dies (e.g. {moe_notes[0]})")
+    if hbm:
+        for d in dies:
+            d.kv_ext_bits, d.kv_bits = d.kv_bits, 0
     # ---- size each die's engine for all the work it holds, then area
     cache = {}
     for d in dies:
@@ -562,6 +581,26 @@ def plan(shape: Shape, node="n5", wbits=4, head_bits=8, kv_bits=12, users=1, max
         logic = logic130 * N["logic"]
         d.area = dict(rom_mm2=rom_um2 / 1e6, kv_mm2=kv_um2 / 1e6, logic_mm2=logic / 1e6, io_mm2=N["io_mm2"],
                       total_mm2=(rom_um2 + kv_um2 + logic) / 1e6 + N["io_mm2"])
+    # ---- HBM: stacks per die for capacity, and for bandwidth so that reading one user's cache
+    # takes no longer than the die's compute for that token
+    hbm_wait = {}
+    if hbm:
+        pos_m = shape.seq_len // 2
+        bw = HBM["tbps"] * 1e12 * HBM["efficiency"]
+        for d in dies:
+            if not d.kv_ext_bits:
+                continue
+            read_b = d.kv_ext_bits / users * (pos_m / shape.seq_len) / 8      # one user's token, mean position
+            t_c = d.cycles / clk
+            n_cap = math.ceil(d.kv_ext_bits / 8 / (HBM["gb"] * 1e9))
+            n_bw = math.ceil(read_b / (bw * t_c)) if t_c > 0 else 1
+            d.hbm_stacks = max(1, n_cap, min(n_bw, HBM["max_stacks"]))
+            if d.hbm_stacks > HBM["max_stacks"]:
+                notes.append(f"die {d.index}: its KV cache needs {d.hbm_stacks} HBM stacks, more than the "
+                             f"{HBM['max_stacks']} one die takes; spread these layers over more dies")
+            hbm_wait[d.index] = max(0.0, read_b / (bw * d.hbm_stacks) - t_c)
+            d.area["phy_mm2"] = d.hbm_stacks * HBM["phy_mm2"]
+            d.area["total_mm2"] += d.area["phy_mm2"]
     # ---- wafer: every region is exposed from the same base reticle, so all regions share one
     # engine configuration and one footprint; only the weight via layer differs per region
     if wafer:
@@ -604,9 +643,9 @@ def plan(shape: Shape, node="n5", wbits=4, head_bits=8, kv_bits=12, users=1, max
         k += len(g)
     if shape.tied and len(dies) > 1:
         hops += 1                                            # embedding row travels from the last die to the first
-    t_compute = t
+    t_compute = t + sum(hbm_wait.values())                    # waiting for HBM counts as the die's time
     t_token = t_compute + hops * hop_s
-    t_stage = max(d.cycles / clk for d in dies) + (2 * hop_s if len(dies) > 1 else 0)
+    t_stage = max(d.cycles / clk + hbm_wait.get(d.index, 0.0) for d in dies) + (2 * hop_s if len(dies) > 1 else 0)
     n = len(dies)
     tot_area = sum(d.area["total_mm2"] for d in dies)
     totals = dict(
@@ -629,9 +668,32 @@ def plan(shape: Shape, node="n5", wbits=4, head_bits=8, kv_bits=12, users=1, max
     for d in dies:
         m_, r_, k_, v_ = op_work(d.ops, pos, lane, kv_bits)
         mac, rom, kvb, vec = mac + m_, rom + r_, kvb + k_, vec + v_
-    e_pj = OVERHEAD * (mac * emac + rom * E["rom_bit"] * (72 / 64 if wafer else 1) + kvb * E["sram_bit"]
-                       + vec * E["mac8"]) + totals["link_bits_per_token"] * L["pj_bit"]
+    e_pj = OVERHEAD * (mac * emac + rom * E["rom_bit"] * (72 / 64 if wafer else 1)
+                       + (0 if hbm else kvb * E["sram_bit"]) + vec * E["mac8"]) + totals["link_bits_per_token"] * L["pj_bit"]
+    if hbm:
+        e_pj += kvb * HBM["pj_bit"]                             # the cache read comes from HBM
     leak_w = tot_area * E["leak_w_mm2"]
+    # ---- per-die yield (Poisson), plain and with SECDED ECC on the weight ROM (hardwire.rom,
+    # ecc=True: +8 check bits per 64, one bad bit per code word corrected). Assumed: 60% of the
+    # defects that land in a ROM array hit a single cell or one bitline (one bit per code word:
+    # corrected); the rest (wordlines, decoders) still kill the die until spare rows exist.
+    if not wafer:
+        d0 = defect_density if defect_density is not None else E["d0"]
+        ys, ye = [], []
+        for d in dies:
+            a, r_ = d.area["total_mm2"], d.area["rom_mm2"]
+            ys.append(math.exp(-d0 * a / 100))
+            ye.append(math.exp(-d0 * (a + r_ * 0.125 - ROM_ECC_FIXES * r_ * 1.125) / 100))
+        totals.update(defect_density_per_cm2=d0, die_yield=sum(ys) / len(ys), die_yield_rom_ecc=sum(ye) / len(ye),
+                      rom_ecc_extra_mm2=0.125 * totals["rom_mm2"])
+    if hbm:
+        stacks = sum(d.hbm_stacks for d in dies)
+        leak_w += stacks * HBM["idle_w"]
+        totals.update(kv_mem="hbm", hbm_stacks=stacks, hbm_gb=stacks * HBM["gb"],
+                      hbm_kv_gb=sum(d.kv_ext_bits for d in dies) / 8e9, hbm_dies=sum(1 for d in dies if d.hbm_stacks),
+                      hbm_usd=stacks * HBM["gb"] * HBM["usd_per_gb"],
+                      interposer_packages_usd=sum(1 for d in dies if d.hbm_stacks) * HBM["package_usd"],
+                      tokens_per_s_per_user=1.0 / t_token)
     totals.update(energy_mj_per_token=e_pj * 1e-9, leakage_w=leak_w,
                   power_w_one_user=e_pj * 1e-12 * totals["tokens_per_s_one_user"] + leak_w,
                   power_w_busy=e_pj * 1e-12 * totals["pipeline_limit_tokens_per_s"] + leak_w)
@@ -672,7 +734,10 @@ def plan(shape: Shape, node="n5", wbits=4, head_bits=8, kv_bits=12, users=1, max
     if shape.n_experts and len(dies) > 1:
         notes.append("mixture-of-experts layers split across dies assume balanced routing; on one die the "
                      "cycle model is exact for the generated engine")
-    return Plan(shape.name, node, link, wbits, head_bits, kv_bits, shape.seq_len, users, max_die_mm2,
+    if hbm:
+        notes.append(f"KV cache in {HBM['label']} beside the dies ({HBM['gb']:.0f} GB, {HBM['tbps']} TB/s per stack, "
+                     f"{HBM['phy_mm2']:.0f} mm² PHY each on the die; PHY area, energy and package cost are estimates)")
+    return Plan(shape.name, node, link, wbits, head_bits, kv_bits, shape.seq_len, users, max_die_mm2, kv_mem,
                 n_params(shape), active_params(shape), dies, totals, notes, wafer_info)
 
 
@@ -711,6 +776,13 @@ def report_md(p: Plan) -> str:
              f"(ceiling {_tps(t['pipeline_limit_tokens_per_s'])} tokens/s when every die is busy with a "
              f"different user; each user needs its own KV cache, set with --users) |",
              f"| Data between dies | {t['link_bits_per_token'] / 8 / 1024:,.1f} KiB per token |",
+             *([f"| Good dies (estimate) | {100 * t['die_yield']:.0f}% at {t['defect_density_per_cm2']:.2f} defects/cm²; "
+                f"{100 * t['die_yield_rom_ecc']:.0f}% with ECC on the weight ROM (+{t['rom_ecc_extra_mm2']:,.0f} mm² in all) |"]
+               if "die_yield" in t else []),
+             *([f"| KV cache in HBM | **{t['hbm_stacks']} stacks** on {t['hbm_dies']} dies, {t['hbm_gb']:,.0f} GB "
+                f"({t['hbm_kv_gb']:,.0f} GB of cache for {p.users} user(s)); HBM ~${t['hbm_usd'] / 1e3:,.0f}k + "
+                f"2.5D packages ~${t['interposer_packages_usd'] / 1e3:,.0f}k per system (estimates) |"]
+               if t.get("kv_mem") == "hbm" else []),
              f"| Different engine layouts | {t['distinct_engine_configs']} (dies with the same layout differ "
              f"only in their ROM via mask) |",
              f"| Power (estimate) | {t['power_w_one_user']:,.0f} W serving one user, {t['power_w_busy']:,.0f} W with every "
@@ -790,6 +862,8 @@ def main(argv=None):
     ap.add_argument("--kv-bits", type=int, default=12)
     ap.add_argument("--context", type=int, default=None, help="tokens of context held in the KV cache")
     ap.add_argument("--users", type=int, default=1, help="concurrent users (each needs its own KV cache)")
+    ap.add_argument("--kv-mem", default="sram", choices=["sram", "hbm"],
+                    help="where the KV cache lives: on the dies (sram) or in HBM stacks beside them (hbm)")
     ap.add_argument("--max-die", type=float, default=800.0, help="largest die in mm² (reticle ~858)")
     ap.add_argument("--link", default="board", choices=list(LINKS))
     ap.add_argument("--logic-fraction", type=float, default=0.25, help="share of each die kept for compute logic")
@@ -809,7 +883,7 @@ def main(argv=None):
         k = a.global_every
         s.layer_windows = tuple(0 if k and (l + 1) % k == 0 else a.window for l in range(s.n_layers))
     p = plan(s, a.node, a.wbits, a.head_bits, a.kv_bits, a.users, a.max_die, a.link, a.logic_fraction, a.clock_mhz,
-             a.objective, wafer=a.wafer, defect_density=a.defect_density)
+             a.objective, wafer=a.wafer, defect_density=a.defect_density, kv_mem=a.kv_mem)
     md = report_md(p)
     print(md)
     if a.out:

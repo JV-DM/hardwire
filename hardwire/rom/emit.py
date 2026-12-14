@@ -17,24 +17,30 @@ def _slices(words, nb, width):
     return [[(w >> (b * width)) & m for w in words] for b in range(nb)]
 
 
-def _group(name, words, nb, width, aw_in, outdir, gds, seg_rows):
+def _group(name, words, nb, width, aw_in, outdir, gds, seg_rows, ecc=False, flips=()):
     parts, files, area, plans, wraps = [], [], 0.0, [], []
     for b, img in enumerate(_slices(words, nb, width)):
         bn = f"{name}_b{b}"
-        r = B.build(img, width, bn, outdir, seg_rows=seg_rows, gds=gds)
+        r = B.build(img, width, bn, outdir, seg_rows=seg_rows, gds=gds, ecc=ecc,
+                    flips=[(w, bit) for (bb, w, bit) in flips if bb == b])
         aw = max(1, (len(img) - 1).bit_length())
-        parts.append(f"  {bn} u{b} (.clk(clk), .a(a[{aw - 1}:0]), .q(q[{(b + 1) * width - 1}:{b * width}]));")
+        parts.append(f"  {bn} u{b} (.clk(clk), .a(a[{aw - 1}:0]), .q(q[{(b + 1) * width - 1}:{b * width}]), "
+                     f".ce(ce_b[{b}]), .ue(ue_b[{b}]));")
         files.append(r["verilog"])
         area += r["macro_area_um2"]
         plans.append(r["plan"])
         wraps.append(r["wrapper"])
-    top = (f"module {name}(input wire clk, input wire [{aw_in - 1}:0] a, output wire [{nb * width - 1}:0] q);\n"
-           + "\n".join(parts) + "\nendmodule\n")
+    top = (f"module {name}(input wire clk, input wire [{aw_in - 1}:0] a, output wire [{nb * width - 1}:0] q,\n"
+           f"  output wire ce, output wire ue);\n  wire [{nb - 1}:0] ce_b, ue_b;\n"
+           + "\n".join(parts) + "\n  assign ce = |ce_b;\n  assign ue = |ue_b;\nendmodule\n")
     return top, files, area, plans, wraps
 
 
-def emit(im, outdir, gds=False, seg_rows=256):
+def emit(im, outdir, gds=False, seg_rows=256, ecc=False, flips=None):
+    """ecc: SECDED check bits in every ROM word (bank.ecc_encode), corrected on the way out;
+    flips: {rom name: [(bank, word, stored bit)]} defects to model (tests)"""
     P = im.params
+    flips = flips or {}
     nb, r, wbl = P["NB"], P["R"], P["WBL"]
     bl = lambda n: max(1, (int(n) - 1).bit_length())
     os.makedirs(outdir, exist_ok=True)
@@ -42,12 +48,13 @@ def emit(im, outdir, gds=False, seg_rows=256):
     for name, words, width, aw in (("llm_wrom", im.wrom or [0], r * 8 * wbl, bl(max(P["N_W"], 1))),
                                    ("llm_crom", im.crom, r * 64, bl(P["N_C"])),
                                    ("llm_rqrom", im.rq, 24, bl(P["N_RQ"]))):
-        t, f, a, plans, w = _group(name, words, nb, width, aw, outdir, gds, seg_rows)
+        t, f, a, plans, w = _group(name, words, nb, width, aw, outdir, gds, seg_rows, ecc, flips.get(name, ()))
         tops.append(t)
         files += f
         wraps += w
         area += a
-        info[name] = dict(banks=nb, words=len(words), width=width, plan=str(plans[0]))
+        info[name] = dict(banks=nb, words=len(words), width=width, plan=str(plans[0]),
+                          stored_width=B.ecc_width(width) if ecc else width)
     top = os.path.join(outdir, "llm_roms.v")
     open(top, "w").write("\n".join(tops))
     return dict(files=files + [top], synth_files=wraps + [top], macro_area_um2=area, info=info)

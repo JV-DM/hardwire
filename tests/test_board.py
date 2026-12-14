@@ -85,6 +85,8 @@ def check_big(n, out):
     assert len(regs) == -(-n // 8)
     lk = pcb.link_route(B, {m: i + 1 for i, m in enumerate(B.nets())})
     assert not lk["skipped"] and lk["straight"] + lk["turns"] == 66 * (n - 1), lk
+    # every lane of a hop arrives within a few ps of the others (1.5 GHz: 667 ps per bit)
+    assert lk["skew_ps_turn"] < 20 and lk["skew_ps_straight"] < 20, lk
     fo = pcb.fanout(B, {m: i + 1 for i, m in enumerate(B.nets())})
     assert not fo["failed"], fo["failed"][:5]
     from hardwire.board import gridroute

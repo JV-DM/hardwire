@@ -708,7 +708,8 @@ module llm_mems #(parameter MEMDIR = "./")(
   output wire [@PPC@*@KVD@*@AB@-1:0] k_q, output wire [@PPC@*@KVD@*@AB@-1:0] v_q,
   input  wire [@SCAW@-1:0] sc_a,  input wire sc_we, input wire [@AP@*@PPC@*32-1:0] sc_d, output wire [@AP@*@PPC@*32-1:0] sc_q,
   input  wire [@R@*8*@SLAW@-1:0] silu_a, output wire [@R@*8*16-1:0] silu_q,
-  input  wire [@R@*@ROAW@-1:0] rope_a, output wire [@R@*4*16-1:0] cos_q, output wire [@R@*4*16-1:0] sin_q
+  input  wire [@R@*@ROAW@-1:0] rope_a, output wire [@R@*4*16-1:0] cos_q, output wire [@R@*4*16-1:0] sin_q,
+  output wire rom_ce, output wire rom_ue
 );
   reg [@NB@*@R@*8*@WBL@-1:0] wrom [0:@N_WM@-1];
   reg [@NB@*@R@*64-1:0] crom [0:@N_C@-1];
@@ -730,10 +731,17 @@ module llm_mems #(parameter MEMDIR = "./")(
   end
 `ifdef MASK_ROM
   // generated mask-ROM banks (hardwire.rom.emit): same one-cycle synchronous behaviour
-  llm_wrom u_wrom (.clk(clk), .a(wrom_a), .q(wrom_q));
-  llm_crom u_crom (.clk(clk), .a(crom_a), .q(crom_q));
-  llm_rqrom u_rqrom (.clk(clk), .a(rq_a), .q(rq_q));
+  // with ECC (hardwire.rom.emit ecc=True) each read is corrected; ce/ue flag a corrected or an
+  // uncorrectable read of the word that just came out
+  wire [2:0] ce3, ue3;
+  llm_wrom u_wrom (.clk(clk), .a(wrom_a), .q(wrom_q), .ce(ce3[0]), .ue(ue3[0]));
+  llm_crom u_crom (.clk(clk), .a(crom_a), .q(crom_q), .ce(ce3[1]), .ue(ue3[1]));
+  llm_rqrom u_rqrom (.clk(clk), .a(rq_a), .q(rq_q), .ce(ce3[2]), .ue(ue3[2]));
+  assign rom_ce = |ce3;
+  assign rom_ue = |ue3;
 `else
+  assign rom_ce = 1'b0;
+  assign rom_ue = 1'b0;
   // synchronous ROM reads (one cycle latency); out-of-range addresses read as zero
   reg [@NB@*@R@*8*@WBL@-1:0] wq; reg [@NB@*@R@*64-1:0] cq; reg [@NB@*24-1:0] rqq;
   always @(posedge clk) begin
@@ -796,7 +804,8 @@ module llm_chip #(parameter MEMDIR = "./")(
   output wire done, output wire [@TOKW@-1:0] tok_out, output wire signed [47:0] best_logit, output wire busy,
   input  wire [@DIM@*@XW@-1:0] x_in,  output wire [@DIM@*@XW@-1:0] x_out,
   input  wire [@DIM@*@AB@-1:0] a_in,  output wire [@DIM@*@AB@-1:0] a_out,
-  input  wire signed [47:0] best_in, input wire [@TOKW@-1:0] besti_in
+  input  wire signed [47:0] best_in, input wire [@TOKW@-1:0] besti_in,
+  output wire rom_ce, output wire rom_ue
 );
   wire [@WAW@-1:0] wrom_a; wire [@NB@*@R@*8*@WBL@-1:0] wrom_q; wire [@CAW@-1:0] crom_a; wire [@NB@*@R@*64-1:0] crom_q;
   wire [@RQAW@-1:0] rq_a; wire [@NB@*24-1:0] rq_q;
